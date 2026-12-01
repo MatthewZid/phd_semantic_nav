@@ -130,7 +130,7 @@ class AudioCLIPSub(Node):
             'human talking',
             # 'footsteps',
             # 'door open or close',
-            'car engine',
+            # 'car engine',
             # 'cat',
             'alarm clock'
         ]
@@ -676,15 +676,34 @@ class AudioCLIPSub(Node):
     
     def _evaluate_node(self, node, observation):
         # calculate time difference between observation and node
-        elapsed_time = (int(observation["start_ns"]) - int(node["last_seen_ns"])) / 1e9 # in seconds
+        observation_start_ns = int(observation["start_ns"])
+        observation_end_ns = int(observation["end_ns"])
 
-        # ignore observations that hugely overlap the node or much older observations
-        if elapsed_time < -0.1:
+        past_observations = node.get("past_observations", [])
+
+        if past_observations:
+            previous_observation = past_observations[-1]
+            previous_start_ns = int(previous_observation["start_ns"])
+        else:
+            previous_start_ns = int(node["first_seen_ns"])
+
+        # Determine chronological progress using start-to-start time.
+        # This permits consecutive sliding clips to overlap.
+        start_advance_s = (observation_start_ns - previous_start_ns) / 1e9
+
+        # Reject duplicate or out-of-order observations. Do not reject a
+        # newer clip merely because it overlaps the previous 3-second clip.
+        if start_advance_s <= 0.0:
             self.get_logger().info(
                 f"Reject node {node['audio_node_id']}: "
-                f"overlap={elapsed_time:.3f}s"
+                f"non_forward_start={start_advance_s:.3f}s"
             )
             return None
+
+        # The actual silence/gap is measured from the previous clip's end.
+        # Overlapping clips therefore have zero gap.
+        elapsed_time = max(0.0, (observation_start_ns - int(node["last_seen_ns"])) / 1e9)
+
         if elapsed_time > 10.0:
             self.get_logger().info(
                 f"Reject node {node['audio_node_id']}: "
@@ -692,8 +711,7 @@ class AudioCLIPSub(Node):
             )
             return None
 
-        elapsed_time = max(0.0, elapsed_time)
-        time_cost = min(elapsed_time / 10.0, 1.0)   # time cost inside [0.0, 1.0]
+        time_cost = min(elapsed_time / 10.0, 1.0)
 
         # calculate cosine similarity between node and observation to identify graph existence
         observation_norm = float(np.linalg.norm(observation['audioclip_embeddings']))
@@ -840,7 +858,7 @@ class AudioCLIPSub(Node):
 
                 return {
                     "timestamp_ns": int(timestamp_ns),
-                    "position_map": previous_positi + previous_velocity * extrapolation_s,
+                    "position_map": previous_position + previous_velocity * extrapolation_s,
                     "velocity_map": previous_velocity.copy(),
                     "radius_m": float(previous_state["radius_m"]),
                     "position_uncertainty_m": float(previous_state["position_uncertainty_m"]) + self.visual_extrapolation_uncertainty_rate * age_s,
@@ -956,17 +974,28 @@ class AudioCLIPSub(Node):
                         if 0 <= source_id_age_ns <= source_id_priority_timeout_ns:
                             source_id_nodes.append((candidate_node_id, node))
 
+                    channel_nodes = [
+                        (candidate_node_id, node)
+                        for candidate_node_id, node in available_nodes
+                        if int(node["latest_channel_idx"])
+                        == observation_channel
+                    ]
+
                     if source_id_nodes:
-                        # A recently observed identical ODAS ID is useful short-term
-                        # evidence, so evaluate those nodes first.
                         candidate_pool = source_id_nodes
-                        association_mode = 'odas_source_id'
+                        association_mode = "odas_source_id"
+
+                    elif channel_nodes:
+                        # Temporary fallback for stationary recordings.
+                        # This restores continuity when ODAS changes its source ID
+                        # but continues using the same output channel.
+                        candidate_pool = channel_nodes
+                        association_mode = "channel_continuity"
+
                     else:
-                        # An ODAS output channel is not a persistent source identity.
-                        # When the ID changes, evaluate all currently available audio
-                        # nodes using the existing temporal, label and embedding logic.
-                        candidate_pool = available_nodes
-                        association_mode = 'embedding_fallback'
+                        # Do not evaluate every unrelated node using embeddings alone.
+                        candidate_pool = []
+                        association_mode = "new_audio_source"
 
                     best_node_id = None
                     best_cost = 0.3
