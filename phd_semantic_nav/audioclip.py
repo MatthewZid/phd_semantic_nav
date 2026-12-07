@@ -130,7 +130,7 @@ class AudioCLIPSub(Node):
             'human talking',
             # 'footsteps',
             # 'door open or close',
-            # 'car engine',
+            # 'car',
             # 'cat',
             'alarm clock'
         ]
@@ -1696,7 +1696,8 @@ class AudioCLIPSub(Node):
                     audio_display_positions[audio_node_id] = np.array([
                             float(display_position_map[0]),
                             float(display_position_map[1]),
-                            float(display_position_map[2] + 1.5),
+                            # float(display_position_map[2] + 1.5),
+                            float(display_position_map[2]),
                         ],
                         dtype=np.float64
                     )
@@ -1712,7 +1713,8 @@ class AudioCLIPSub(Node):
 
                     node_marker.pose.position.x = float(display_position_map[0])
                     node_marker.pose.position.y = float(display_position_map[1])
-                    node_marker.pose.position.z = float(display_position_map[2] + 1.5)
+                    # node_marker.pose.position.z = float(display_position_map[2] + 1.5)
+                    node_marker.pose.position.z = float(display_position_map[2])
                     node_marker.pose.orientation.w = 1.0
 
                     node_marker.scale.x = 0.30
@@ -1737,10 +1739,12 @@ class AudioCLIPSub(Node):
 
                     text_marker.pose.position.x = float(display_position_map[0])
                     text_marker.pose.position.y = float(display_position_map[1])
-                    text_marker.pose.position.z = float(display_position_map[2] + 1.5 + 0.3)
+                    # text_marker.pose.position.z = float(display_position_map[2] + 1.5 + 0.3)
+                    text_marker.pose.position.z = float(display_position_map[2] + 0.3)
                     text_marker.pose.orientation.w = 1.0
 
                     text_marker.scale.z = 0.16
+                    text_marker.scale.x = 0.16
 
                     text_marker.color.r = 0.318
                     text_marker.color.g = 0.749
@@ -1752,7 +1756,7 @@ class AudioCLIPSub(Node):
                     text_marker.text = (
                         f"{node['label']}\n"
                         f"{float(node['label_confidence']):.2f}\n"
-                        f"ODAS IDs={source_ids_text}"
+                        # f"ODAS IDs={source_ids_text}"
                     )
 
                     audio_graph_marker_array.markers.append(text_marker)
