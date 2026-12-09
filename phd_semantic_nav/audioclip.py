@@ -4,10 +4,12 @@ import tf2_ros
 import numpy as np
 import threading
 import queue
+import traceback
 from std_msgs.msg import Float32MultiArray
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPolicy
 from rclpy.duration import Duration
 from rclpy.time import Time
+from rclpy.logging import LoggingSeverity
 import torch
 import cv2
 from PIL import Image
@@ -35,6 +37,7 @@ import glob
 from collections import defaultdict, deque
 from visualization_msgs.msg import Marker, MarkerArray
 from itertools import combinations
+from scipy.optimize import linear_sum_assignment
 from geometry_msgs.msg import Point
 
 from torchvision.transforms import (
@@ -76,11 +79,20 @@ class AudioCLIPSub(Node):
 
         self.batch_size = 1
         self.audioclip_q = queue.Queue(maxsize=100)
+        # When inference is slower than the clips arrive, process only the
+        # newest waiting clip of every separation channel and skip the
+        # older ones. Set to False to process every clip.
+        self.drop_stale_clips = True
+        # Messages taken from the queue that still wait to be processed.
+        # Only the inference thread touches this.
+        self.pending_messages = deque()
 
         self.aclp = AudioCLIP(pretrained=f'{audioclip_path}/assets/AudioCLIP-Full-Training.pt')
         self.aclp.eval()
         self.audio_transforms = ToTensor1D()
 
+        # Crops are padded to a square before this transform (see
+        # decode_crop_tensor), so CenterCrop does not cut anything off.
         self.image_transforms = Compose([
             Resize(224, interpolation=InterpolationMode.BICUBIC),
             CenterCrop(224),
@@ -152,6 +164,13 @@ class AudioCLIPSub(Node):
         self.audio_visual_edges = {}
 
         self.sst_cone_half_angle_deg = 15.0
+        # Display only: how far the search cones are drawn in RViz (the
+        # cones themselves have no end) and their opacity. The cones of a
+        # clip are drawn as one non-overlapping shape, so this is the
+        # opacity that is seen.
+        self.search_cone_visualization_length_m = 5.0
+        self.search_cone_visualization_alpha = 0.25
+        self.visualize_cones_flag = True
         # Moving objects may only be extrapolated briefly.
         self.moving_visual_state_maximum_age_s = 5.0
         self.moving_visual_extrapolation_limit_s = 1.0
@@ -184,10 +203,34 @@ class AudioCLIPSub(Node):
         self.visual_crop_latency_allowance_s = 2.0
 
         # Initial semantic verification parameters (must be tweaked accordingly)
-        self.minimum_audio_image_similarity = 0.14
-        self.minimum_audio_image_margin = 0.02
-        # Margin applied to the joint geometric-semantic score.
-        self.minimum_association_score_margin = 0.01
+        # Semantic verification compares the visual crop of a candidate with
+        # the audio clip itself (AudioCLIP audio-image head).
+        #
+        # The raw audio-image cosine is not comparable between crops: on real
+        # clips a couch crop scored as high as the speaking person, because
+        # some crops are simply closer to every audio embedding. The cosine
+        # is therefore centred per crop: the mean cosine between that crop
+        # and a set of meaningless reference sounds (noise, tones) is
+        # subtracted. What remains is how much better the crop matches THIS
+        # sound than it matches sound in general.
+        #
+        # A candidate is eligible when its centred similarity reaches the
+        # value below (0.0: better than the meaningless sounds).
+        self.minimum_centered_audio_image_similarity = 0.0
+
+        # One 3-second clip against one crop is a noisy measurement: for the
+        # true source the centred similarity was measured at about +0.01 to
+        # +0.02 on average with a clip-to-clip spread of about 0.02. The
+        # decision therefore uses the mean over the recent clips of the same
+        # (audio node, visual object) pair.
+        self.semantic_evidence_max_clips = 8
+        self.semantic_evidence_window_s = 30.0
+        self.reference_audio_duration_s = 3.0
+        self.reference_audio_features = None
+
+        # The top candidate must beat the runner-up by this fraction of its
+        # own joint geometric-semantic score.
+        self.minimum_association_score_relative_margin = 0.1
 
         self.minimum_edge_support_count = 2
         self.minimum_edge_support_ratio = 0.6
@@ -197,7 +240,54 @@ class AudioCLIPSub(Node):
         self.minimum_switch_support_ratio = 0.75
         self.odas_source_id_priority_timeout_s = 6.0
 
-        self.obs_cache = defaultdict(lambda: deque(maxlen=50)) # cache memory for recent visual observation messages
+        # AudioCLIP's audio head (ESResNeXt) was trained on 44.1 kHz audio
+        # expressed in the int16 amplitude range: its first step rescales
+        # [-32768, 32767] to [-1, 1]. Clips are resampled and rescaled to
+        # that convention before inference.
+        self.audioclip_sample_rate = 44100
+        self.audioclip_int16_scaling = True
+
+        # A separated ODAS channel without a source is (near) silent. Such a
+        # clip must not be classified: the softmax always picks some label.
+        # Expressed relative to full scale (1e-4 is -80 dBFS).
+        self.minimum_clip_rms = 1e-4
+
+        # A clip whose best label has a raw audio-text cosine similarity
+        # below this value is labelled as unknown instead of being forced
+        # into one of self.LABELS. Tune it with the logged raw similarities.
+        self.minimum_audio_text_similarity = 0.0
+        self.unknown_label = 'unknown'
+
+        # Audio observation -> audio node matching
+        self.audio_node_match_cost_threshold = 0.3
+        # Weight of the stored node embedding when a new clip is merged.
+        self.audio_node_embedding_smoothing = 0.6
+        # Forgetting factor of the accumulated label evidence of a node.
+        self.audio_label_score_decay = 0.8
+
+        self.maximum_consecutive_visual_misses = 3
+
+        # Source separation is not perfect: a loud source leaks into the
+        # separated channels of the other sources, and a leaked alarm can
+        # outweigh quiet speech in the label of that channel. Before a clip
+        # is labelled, the part of its embedding that is explained by a
+        # concurrent source is removed, when that source expresses the top
+        # label of the clip more strongly (by the ratio below) than the clip
+        # itself does. The label then describes what is left.
+        self.leakage_dominance_ratio = 1.25
+        # Another node counts as concurrent when it was heard up to this
+        # long before the clip started.
+        self.leakage_concurrency_tolerance_s = 3.0
+        # If less than this share of the embedding is left, the clip has no
+        # content of its own to label and keeps its original label.
+        self.minimum_leakage_residual_norm = 0.3
+
+        # Visual crops are kept by age, not by count, so that a crop from
+        # inside a 3-second clip still exists when the clip is processed.
+        self.visual_crop_cache_duration_s = 15.0
+        self.visual_crop_cache_min_interval_s = 0.1
+
+        self.obs_cache = defaultdict(deque) # cache memory for recent visual observation messages
         self.wo_lock = threading.Lock()
         self.obs_lock = threading.Lock()
 
@@ -206,6 +296,9 @@ class AudioCLIPSub(Node):
             ((_, _, self.text_features), _), _ = self.aclp(text=text)
         self.text_features = self.text_features / torch.linalg.norm(self.text_features, dim=-1, keepdim=True)
         self.scale_audio_text = torch.clamp(self.aclp.logit_scale_at.exp(), min=1.0, max=100.0)
+        self.reference_audio_features = self.build_reference_audio_features()
+        self.text_features_np = self.text_features.detach().cpu().numpy().astype(np.float64)
+        self.scale_audio_text_value = float(self.scale_audio_text)
 
         # test audio
         # self.test_audio = list()
@@ -272,38 +365,59 @@ class AudioCLIPSub(Node):
 
                     self.visual_graph_nodes[object_id]['state_history'].append(state)
 
+            # /world_objects is a complete snapshot. An object that is no
+            # longer part of it must not stay active with its last state.
+            received_object_ids = {int(world_object.world_object_id) for world_object in msg.objects}
+            for object_id, node in self.visual_graph_nodes.items():
+                if object_id not in received_object_ids:
+                    node['active'] = False
+
             active_objects = {object_id: node for object_id, node in self.visual_graph_nodes.items() if node.get("active", False)}
 
             # create edges
             current_near_edges = set()
-            for (id_a, object_a), (id_b, object_b) in combinations(active_objects.items(), 2):
-                position_a = np.asarray(object_a["position_map"], dtype=np.float64)
-                position_b = np.asarray(object_b["position_map"], dtype=np.float64)
 
-                distance_m = float(np.linalg.norm(position_a - position_b))
-                proximity_threshold = 1.0 + float(object_a["radius_m"]) + float(object_b["radius_m"]) + float(object_a["position_uncertainty_m"]) + float(object_b["position_uncertainty_m"])
+            # All pairwise distances and proximity thresholds at once; only
+            # the pairs that are actually near each other are visited below.
+            active_ids = list(active_objects.keys())
+            near_pairs = []
+
+            if len(active_ids) >= 2:
+                active_positions = np.array([active_objects[object_id]["position_map"] for object_id in active_ids], dtype=np.float64).reshape(-1, 3)
+                active_margins = np.array(
+                    [float(active_objects[object_id]["radius_m"]) + float(active_objects[object_id]["position_uncertainty_m"]) for object_id in active_ids],
+                    dtype=np.float64
+                )
+
+                pair_distances = np.linalg.norm(active_positions[:, None, :] - active_positions[None, :, :], axis=-1)
+                pair_thresholds = 1.0 + active_margins[:, None] + active_margins[None, :]
+                first_indices, second_indices = np.nonzero(np.triu(pair_distances <= pair_thresholds, k=1))
+                near_pairs = [
+                    (active_ids[first_index], active_ids[second_index], float(pair_distances[first_index, second_index]))
+                    for first_index, second_index in zip(first_indices.tolist(), second_indices.tolist())
+                ]
+
+            for id_a, id_b, distance_m in near_pairs:
                 edge_key = (min(id_a, id_b), max(id_a, id_b), 'nearest')
+                current_near_edges.add(edge_key)
 
-                if distance_m <= proximity_threshold:
-                    current_near_edges.add(edge_key)
-
-                    if edge_key not in self.visual_graph_edges:
-                        self.visual_graph_edges[edge_key] = {
-                            "source_id": edge_key[0],
-                            "target_id": edge_key[1],
-                            "type": "nearest",
-                            "distance_m": distance_m,
-                            "first_seen_ns": timestamp_ns,
-                            "last_seen_ns": timestamp_ns,
-                            "observation_count": 1,
-                            "active": True
-                        }
-                    else:
-                        edge = self.visual_graph_edges[edge_key]
-                        edge["distance_m"] = distance_m
-                        edge["last_seen_ns"] = timestamp_ns
-                        edge["observation_count"] += 1
-                        edge["active"] = True
+                if edge_key not in self.visual_graph_edges:
+                    self.visual_graph_edges[edge_key] = {
+                        "source_id": edge_key[0],
+                        "target_id": edge_key[1],
+                        "type": "nearest",
+                        "distance_m": distance_m,
+                        "first_seen_ns": timestamp_ns,
+                        "last_seen_ns": timestamp_ns,
+                        "observation_count": 1,
+                        "active": True
+                    }
+                else:
+                    edge = self.visual_graph_edges[edge_key]
+                    edge["distance_m"] = distance_m
+                    edge["last_seen_ns"] = timestamp_ns
+                    edge["observation_count"] += 1
+                    edge["active"] = True
 
             # Deactivate nearest edges that are no longer present.
             for edge_key, edge in self.visual_graph_edges.items():
@@ -591,12 +705,23 @@ class AudioCLIPSub(Node):
 
     def vo_callback(self, msg):
         timestamp_ns = msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec
+        minimum_interval_ns = int(self.visual_crop_cache_min_interval_s * 1e9)
+        cutoff_ns = timestamp_ns - int(self.visual_crop_cache_duration_s * 1e9)
 
         with self.obs_lock:
             for obs in msg.observations:
-                object_id = int(obs.world_object_id)
+                # An observation without an encoded crop cannot be used for
+                # the audio-image comparison.
+                if len(obs.crop.data) == 0:
+                    continue
 
-                self.obs_cache[object_id].append({
+                object_id = int(obs.world_object_id)
+                object_cache = self.obs_cache[object_id]
+
+                if object_cache and 0 <= timestamp_ns - int(object_cache[-1]['timestamp_ns']) < minimum_interval_ns:
+                    continue
+
+                object_cache.append({
                     'timestamp_ns': timestamp_ns,
                     'has_track_id': obs.has_track_id,
                     'track_id': int(obs.track_id),
@@ -608,72 +733,299 @@ class AudioCLIPSub(Node):
                     'image_height': obs.image_height,
                     'crop': obs.crop
                 })
-    
+
+            # Drop crops that are too old to match any pending audio clip.
+            for object_id in list(self.obs_cache.keys()):
+                object_cache = self.obs_cache[object_id]
+
+                while object_cache and int(object_cache[0]['timestamp_ns']) < cutoff_ns:
+                    object_cache.popleft()
+
+                if not object_cache:
+                    del self.obs_cache[object_id]
+
     def sss_callback(self, msg):
-        self.get_logger().info(f'Placing in queue..')
-        # data = np.array(msg.data.data, dtype=np.float32).reshape((msg.data.layout.dim[0].size, msg.data.layout.dim[1].size))
-        data_list = []
-        metadata_list = []
         audio_observations = []
 
-        # associate world object (vision) with sound source direction (audio)
         for odas_sss_msg in msg.sources:
-            audio_clip_candidates = {}
-            audio = np.array(odas_sss_msg.data, dtype=np.float32)
-            data_list.append(audio)
-            # metadata_list.append((odas_sss_msg.start, odas_sss_msg.end, odas_sss_msg.id, \
-            #                       odas_sss_msg.channel_idx, odas_sss_msg.sample_rate, odas_sss_msg.frame_sample_count, odas_sss_msg.sst))
+            audio = np.nan_to_num(np.asarray(odas_sss_msg.data, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+            sample_rate = int(odas_sss_msg.sample_rate)
+            odas_source_id = int(odas_sss_msg.id)
 
+            if audio.size == 0 or sample_rate <= 0:
+                continue
+
+            # Silence is checked per separated source. A silent channel next
+            # to an active one must not become an audio node.
+            peak = float(np.max(np.abs(audio)))
+            full_scale = 1.0 if peak <= 1.0 else 32768.0
+            rms = float(np.sqrt(np.mean(np.square(audio, dtype=np.float64)))) / full_scale
+
+            if rms < self.minimum_clip_rms:
+                self.get_logger().info(f"\033[91mDiscarding silent clip: ODAS={odas_source_id}, channel={int(odas_sss_msg.channel_idx)}, rms={rms:.2e}\033[0m")
+                continue
+
+            # Keep only the tracked directions that belong to this source.
+            # The filter is skipped when the SST entries carry no usable IDs.
+            sst_entries = list(odas_sss_msg.sst)
+            own_sst_entries = [sst for sst in sst_entries if int(sst.id) == odas_source_id]
+            if own_sst_entries:
+                sst_entries = own_sst_entries
+
+            # Normalize all directions of the clip at once.
             source_directions = []
-            for sst in odas_sss_msg.sst:
-                direction = np.array([sst.x, sst.y, sst.z], dtype=np.float64)
-                norm = np.linalg.norm(direction)
-                if norm < 1e-9: continue
-                direction /= norm
 
-                source_directions.append({
-                    'timestamp_ns': int(sst.stamp.sec) * 1_000_000_000 + sst.stamp.nanosec,
-                    'direction_mic': direction,
-                    'activity': float(sst.activity)
-                })
+            if sst_entries:
+                raw_directions = np.array([(sst.x, sst.y, sst.z) for sst in sst_entries], dtype=np.float64).reshape(-1, 3)
+                direction_norms = np.linalg.norm(raw_directions, axis=1)
+                valid_directions = np.isfinite(direction_norms) & (direction_norms >= 1e-9)
+                unit_directions = raw_directions / np.where(valid_directions, direction_norms, 1.0)[:, None]
+
+                source_directions = [
+                    {
+                        'timestamp_ns': int(sst.stamp.sec) * 1_000_000_000 + int(sst.stamp.nanosec),
+                        'direction_mic': unit_direction,
+                        'activity': float(sst.activity)
+                    }
+                    for sst, unit_direction, is_valid in zip(sst_entries, unit_directions, valid_directions)
+                    if is_valid
+                ]
+
+            source_directions.sort(key=lambda direction_state: direction_state['timestamp_ns'])
 
             audio_observations.append({
                 'audio_obs_id': self.audio_obs_id,
-                'odas_source_id': int(odas_sss_msg.id),
+                'odas_source_id': odas_source_id,
                 'channel_idx': int(odas_sss_msg.channel_idx),
                 'start_ns': int(odas_sss_msg.start.sec) * 1_000_000_000 + int(odas_sss_msg.start.nanosec),
                 'end_ns': int(odas_sss_msg.end.sec) * 1_000_000_000 + int(odas_sss_msg.end.nanosec),
-                'sample_rate': int(odas_sss_msg.sample_rate),
-                'duration_sec': float(audio.size) / float(odas_sss_msg.sample_rate),
-                'audio': audio.copy(),
+                'sample_rate': sample_rate,
+                'duration_sec': float(audio.size) / float(sample_rate),
+                'audio': audio,
                 'odas_directions': source_directions,
                 'audioclip_embeddings': None,
                 'label': '',
-                'label_confidence': None
+                'label_confidence': None,
+                'label_scores': {}
             })
 
             self.audio_obs_id += 1
 
-        # proceed with semantic similarity
-        data = np.stack(data_list, axis=0, dtype=np.float32)
-        rms = np.sqrt(np.mean(data**2))
-        if rms < 1e-6:
-            self.get_logger().info(f"\033[91mDiscarding...\033[0m")
+        if not audio_observations:
             return
 
-        # per-chunk normalization
-        # data = data / rms * 0.1
-        # self.get_logger().info(f"\033[95mReceived min: {data.min():.6f}, max: {data.max():.6f}\033[0m")
-        # self.get_logger().info(f"\033[95mReceived mean: {data.mean():.6f}\033[0m")
-        # self.get_logger().info(f"\033[95mReceived std: {data.std():.6f}\033[0m")
-        # self.get_logger().info(f"\033[95mReceived RMS: {np.sqrt(np.mean(data**2)):.6f}\033[0m")
-        # self.get_logger().info(f"\033[95mReceived vals: {data[:, :5]}\033[0m")
-        # self.audioclip_q.put((msg.header, data, metadata_list))
-        self.audioclip_q.put((msg.header, data, audio_observations))
-        # for i in range(data.shape[0]):
-        #     source = data[i].reshape(1, -1)
-        #     self.audioclip_q.put((source, msg.sst, msg.i, msg.stride))
-    
+        # Never block the executor: when inference falls behind, the oldest
+        # pending batch is dropped (its TF and crop data expire anyway).
+        while True:
+            try:
+                self.audioclip_q.put_nowait((msg.header, audio_observations))
+                break
+            except queue.Full:
+                try:
+                    self.audioclip_q.get_nowait()
+                    self.audioclip_q.task_done()
+                    self.get_logger().warning("Inference is falling behind: dropped the oldest audio batch")
+                except queue.Empty:
+                    pass
+
+    def classify_audio_embedding(self, embedding, presence_embedding=None):
+        """Zero-shot label of an audio embedding over self.LABELS.
+
+        embedding decides which label ranks first. Whether that label is
+        present at all ('unknown' otherwise) is judged on presence_embedding
+        when it is given. An embedding from which other sources were
+        removed has all of its cosines pushed down, so its absolute values
+        no longer tell whether the clip contains the label; the embedding
+        of the clip as it was recorded does.
+        """
+        embedding = np.asarray(embedding, dtype=np.float64)
+        embedding = embedding / max(float(np.linalg.norm(embedding)), 1e-12)
+
+        cosines = self.text_features_np @ embedding
+        logits = self.scale_audio_text_value * cosines
+        probabilities = np.exp(logits - np.max(logits))
+        probabilities = probabilities / np.sum(probabilities)
+        best_label_index = int(np.argmax(probabilities))
+
+        presence_cosines = cosines
+
+        if presence_embedding is not None:
+            presence_embedding = np.asarray(presence_embedding, dtype=np.float64)
+            presence_embedding = presence_embedding / max(float(np.linalg.norm(presence_embedding)), 1e-12)
+            presence_cosines = self.text_features_np @ presence_embedding
+
+        if float(presence_cosines[best_label_index]) < self.minimum_audio_text_similarity:
+            # None of the labels describes this embedding.
+            return self.unknown_label, 1.0, {self.unknown_label: 1.0}, cosines
+
+        label_scores = {str(self.LABELS[label_index]): float(probabilities[label_index]) for label_index in range(len(self.LABELS))}
+
+        return str(self.LABELS[best_label_index]), float(probabilities[best_label_index]), label_scores, cosines
+
+    def remove_concurrent_source_leakage(self, observation, own_node_id):
+        """Remove what concurrent, stronger sources explain of a clip embedding.
+
+        Returns the remaining unit embedding and the IDs of the audio nodes
+        whose content was removed, or (None, []) when nothing was removed.
+        """
+        embedding = np.asarray(observation['audioclip_embeddings'], dtype=np.float64)
+        embedding_norm = float(np.linalg.norm(embedding))
+
+        if embedding_norm < 1e-9:
+            return None, []
+
+        embedding = embedding / embedding_norm
+        own_cosines = self.text_features_np @ embedding
+        top_label_index = int(np.argmax(own_cosines))
+        own_strength = float(own_cosines[top_label_index])
+
+        if own_strength <= 0.0:
+            return None, []
+
+        earliest_last_seen_ns = int(observation['start_ns']) - int(self.leakage_concurrency_tolerance_s * 1e9)
+        dominant_sources = []
+
+        for node_id, node in self.audio_graph_nodes.items():
+            if own_node_id is not None and int(node_id) == int(own_node_id):
+                continue
+
+            # The other source must be audible during this clip.
+            if int(node['last_seen_ns']) < earliest_last_seen_ns or int(node['first_seen_ns']) > int(observation['end_ns']):
+                continue
+
+            other_embedding = np.asarray(node['audioclip_embeddings'], dtype=np.float64)
+            other_norm = float(np.linalg.norm(other_embedding))
+
+            if other_norm < 1e-9:
+                continue
+
+            other_embedding = other_embedding / other_norm
+            other_strength = float(self.text_features_np[top_label_index] @ other_embedding)
+
+            # Only a source that carries the clip's top label clearly more
+            # strongly can be where that label leaked from. Two sources of
+            # the same kind (two people talking) are left untouched.
+            if other_strength >= self.leakage_dominance_ratio * own_strength:
+                dominant_sources.append((other_strength, int(node_id), other_embedding))
+
+        if not dominant_sources:
+            return None, []
+
+        dominant_sources.sort(key=lambda source: -source[0])
+        residual = embedding.copy()
+
+        for _, _, other_embedding in dominant_sources:
+            residual = residual - float(residual @ other_embedding) * other_embedding
+
+        residual_norm = float(np.linalg.norm(residual))
+
+        if residual_norm < self.minimum_leakage_residual_norm:
+            return None, []
+
+        return residual / residual_norm, [node_id for _, node_id, _ in dominant_sources]
+
+    def prepare_audio_for_model(self, audio, sample_rate):
+        audio = np.asarray(audio, dtype=np.float32)
+
+        if int(sample_rate) != self.audioclip_sample_rate:
+            audio = librosa.resample(audio, orig_sr=int(sample_rate), target_sr=self.audioclip_sample_rate)
+
+        if self.audioclip_int16_scaling:
+            peak = float(np.max(np.abs(audio))) if audio.size else 0.0
+
+            # Normalized float audio ([-1, 1]) is brought to the int16 range.
+            if 0.0 < peak <= 1.0:
+                audio = audio * 32768.0
+
+        return np.ascontiguousarray(audio, dtype=np.float32)
+
+    def assign_observations_to_nodes(self, observations):
+        """Match all observations of one batch to audio nodes at once.
+
+        A node can receive one observation per batch. Solving the batch
+        jointly avoids the order dependence of a greedy assignment, where
+        an early observation could take the node of a later one and force
+        the creation of a duplicate node.
+        """
+        assignments = [
+            {
+                'node_id': None,
+                'mode': 'new_audio_source',
+                'cost': None,
+                'candidate_costs': {},
+                'rejected': [],
+                'stale': False
+            }
+            for _ in observations
+        ]
+
+        node_ids = list(self.audio_graph_nodes.keys())
+
+        if not observations or not node_ids:
+            return assignments
+
+        unassigned_cost = 1e3
+        # A node that recently carried the same ODAS source ID is preferred
+        # over a node that merely used the same separation channel.
+        channel_penalty = 1.0
+        source_id_priority_timeout_ns = int(self.odas_source_id_priority_timeout_s * 1e9)
+
+        cost_matrix = np.full((len(observations), len(node_ids) + len(observations)), unassigned_cost, dtype=np.float64)
+        feasible_pairs = {}
+
+        for observation_index, observation in enumerate(observations):
+            observation_source_id = int(observation['odas_source_id'])
+            observation_channel = int(observation['channel_idx'])
+            observation_end_ns = int(observation['end_ns'])
+
+            for node_index, node_id in enumerate(node_ids):
+                node = self.audio_graph_nodes[node_id]
+                source_last_seen_ns = node.get('odas_source_last_seen_ns', {}).get(observation_source_id)
+
+                # Reject an old ID that ODAS may have reassigned.
+                source_match = source_last_seen_ns is not None and 0 <= observation_end_ns - int(source_last_seen_ns) <= source_id_priority_timeout_ns
+                channel_match = int(node['latest_channel_idx']) == observation_channel
+
+                if not (source_match or channel_match or source_last_seen_ns is not None):
+                    continue
+
+                cost, rejection = self._evaluate_node(node, observation)
+
+                if cost is None:
+                    assignments[observation_index]['rejected'].append(node_id)
+
+                    # The node already holds this or a newer clip of the same
+                    # ODAS source: the observation is a duplicate.
+                    if rejection == 'stale' and source_last_seen_ns is not None:
+                        assignments[observation_index]['stale'] = True
+
+                    continue
+
+                if not (source_match or channel_match):
+                    continue
+
+                assignments[observation_index]['candidate_costs'][node_id] = round(cost, 3)
+
+                if cost >= self.audio_node_match_cost_threshold:
+                    continue
+
+                cost_matrix[observation_index, node_index] = cost + (0.0 if source_match else channel_penalty)
+                feasible_pairs[(observation_index, node_index)] = ('odas_source_id' if source_match else 'channel_continuity', cost)
+
+        row_indices, column_indices = linear_sum_assignment(cost_matrix)
+
+        for observation_index, node_index in zip(row_indices, column_indices):
+            pair = feasible_pairs.get((int(observation_index), int(node_index)))
+
+            if pair is None or assignments[observation_index]['stale']:
+                continue
+
+            assignments[observation_index]['node_id'] = node_ids[node_index]
+            assignments[observation_index]['mode'] = pair[0]
+            assignments[observation_index]['cost'] = pair[1]
+
+        return assignments
+
     def _evaluate_node(self, node, observation):
         # calculate time difference between observation and node
         observation_start_ns = int(observation["start_ns"])
@@ -698,7 +1050,7 @@ class AudioCLIPSub(Node):
                 f"Reject node {node['audio_node_id']}: "
                 f"non_forward_start={start_advance_s:.3f}s"
             )
-            return None
+            return None, 'stale'
 
         # The actual silence/gap is measured from the previous clip's end.
         # Overlapping clips therefore have zero gap.
@@ -709,7 +1061,7 @@ class AudioCLIPSub(Node):
                 f"Reject node {node['audio_node_id']}: "
                 f"gap={elapsed_time:.3f}s"
             )
-            return None
+            return None, 'gap'
 
         time_cost = min(elapsed_time / 10.0, 1.0)
 
@@ -718,7 +1070,7 @@ class AudioCLIPSub(Node):
         node_norm = float(np.linalg.norm(node["audioclip_embeddings"]))
 
         if observation_norm < 1e-9 or node_norm < 1e-9:
-            return None
+            return None, 'invalid'
 
         embedding_similarity = float(np.dot(observation['audioclip_embeddings'], node["audioclip_embeddings"]) / (observation_norm * node_norm))
         embedding_similarity = float(np.clip(embedding_similarity, -1.0, 1.0))  # cosine similarity inside [-1.0, 1.0]
@@ -726,17 +1078,20 @@ class AudioCLIPSub(Node):
         embedding_cost = (1.0 - embedding_similarity) / 2.0 # embedding cost inside [0.0, 1.0]
 
         # label match
-        labels_match = observation["label"] == node["label"]
+        # At this point the observation carries its label before leakage
+        # removal, so it is also compared with the node's last such label.
+        labels_match = observation["label"] in (node["label"], node.get("latest_raw_label"))
         label_cost = 0.0 if labels_match else 1.0
 
         # weighted total cost
         cost = 0.7 * embedding_cost + 0.2 * time_cost + 0.1 * label_cost
 
-        return max(0.0, float(cost))
+        return max(0.0, float(cost)), None
 
     def create_new_node(self, observation):
+        # The observation itself is appended by the caller once its visual
+        # association has been evaluated.
         accumulated_observations = deque(maxlen=5)
-        accumulated_observations.append(observation.copy())
 
         self.audio_graph_nodes[self.audio_node_id] = {
             'audio_node_id': self.audio_node_id,
@@ -756,9 +1111,9 @@ class AudioCLIPSub(Node):
             'audioclip_embeddings': observation['audioclip_embeddings'].copy(),
             'label': str(observation['label']),
             'label_confidence': observation['label_confidence'],
-            'label_scores': {
-                str(observation['label']): float(observation['label_confidence'])
-            },
+            'label_scores': {str(label): float(score) for label, score in observation['label_scores'].items()},
+            'observation_count': 1,
+            'latest_raw_label': str(observation.get('raw_label', observation['label'])),
             'latest_visual_grounding_status': 'unobserved',
             'consecutive_visual_misses': 0,
             'active': True,
@@ -766,7 +1121,9 @@ class AudioCLIPSub(Node):
             'latest_visual_candidates': [],
             'associated_world_object_id': None,
             'visual_grounding_status': 'unobserved',
-            'candidate_history': deque(maxlen=10)
+            'candidate_history': deque(maxlen=10),
+            # world_object_id -> recent (clip end time, centred similarity)
+            'visual_similarity_history': {}
         }
 
         self.audio_node_id += 1
@@ -881,17 +1238,647 @@ class AudioCLIPSub(Node):
 
         return None
 
+    def select_visual_states(self, timestamps_ns, positions, velocities, radii, uncertainties, actives, state_counts, query_ns):
+        """select_visual_state for all objects and all query times at once.
+
+        The state histories of O objects are given as arrays padded to S
+        states and sorted by time (timestamps_ns is padded with the largest
+        int64). query_ns holds K times. Every returned array has the shape
+        (O, K): 'valid' tells whether select_visual_state would return a
+        state there, and 'position', 'radius', 'uncertainty' and 'active'
+        hold that state.
+        """
+        object_count, state_capacity = timestamps_ns.shape
+        query_ns = np.asarray(query_ns, dtype=np.int64)
+        rows = np.arange(object_count)[:, None]
+
+        # Number of states at or before each query time; the state after
+        # them is the first future state.
+        previous_count = np.sum(timestamps_ns[:, None, :] <= query_ns[None, :, None], axis=2)
+        has_previous = previous_count > 0
+        has_future = previous_count < state_counts[:, None]
+        previous_index = np.clip(previous_count - 1, 0, state_capacity - 1)
+        future_index = np.clip(previous_count, 0, state_capacity - 1)
+
+        previous_ns = timestamps_ns[rows, previous_index]
+        future_ns = timestamps_ns[rows, future_index]
+        previous_position = positions[rows, previous_index]
+        future_position = positions[rows, future_index]
+        previous_velocity = velocities[rows, previous_index]
+        previous_radius = radii[rows, previous_index]
+        future_radius = radii[rows, future_index]
+        previous_uncertainty = uncertainties[rows, previous_index]
+        future_uncertainty = uncertainties[rows, future_index]
+        previous_active = actives[rows, previous_index]
+        future_active = actives[rows, future_index]
+
+        # 1. Interpolate between the surrounding states.
+        visual_gap_s = (future_ns - previous_ns) / 1e9
+        interpolate = has_previous & has_future & (future_ns > previous_ns) & (visual_gap_s <= self.visual_interpolation_maximum_gap_s)
+        alpha = np.clip((query_ns[None, :] - previous_ns) / np.where(interpolate, future_ns - previous_ns, 1), 0.0, 1.0)
+
+        # 2. Otherwise use the last measured state. An object is stationary
+        # when the median speed of its last few states is low.
+        window = int(self.stationary_velocity_window)
+        recent_index = previous_index[:, :, None] - np.arange(window)[None, None, :]
+        recent_valid = (recent_index >= 0) & has_previous[:, :, None]
+        speeds = np.linalg.norm(velocities, axis=2)
+        recent_speeds = np.sort(np.where(recent_valid, speeds[rows[:, :, None], np.clip(recent_index, 0, state_capacity - 1)], np.inf), axis=2)
+        recent_count = recent_valid.sum(axis=2)
+        lower_middle = np.clip((recent_count - 1) // 2, 0, window - 1)
+        upper_middle = np.clip(recent_count // 2, 0, window - 1)
+        median_speed = 0.5 * (
+            np.take_along_axis(recent_speeds, lower_middle[:, :, None], axis=2)[:, :, 0]
+            + np.take_along_axis(recent_speeds, upper_middle[:, :, None], axis=2)[:, :, 0]
+        )
+        is_stationary = (recent_count >= 2) & (median_speed <= self.stationary_speed_threshold_mps)
+
+        age_s = (query_ns[None, :] - previous_ns) / 1e9
+        use_previous = has_previous & ~interpolate
+        hold = use_previous & is_stationary & (age_s >= 0.0) & (age_s <= self.stationary_visual_state_maximum_age_s)
+        extrapolate = use_previous & ~is_stationary & (age_s >= 0.0) & (age_s <= self.moving_visual_state_maximum_age_s)
+
+        # 3. Otherwise accept a state that lies just after the query time.
+        future_difference_s = (future_ns - query_ns[None, :]) / 1e9
+        use_future = has_future & ~interpolate & ~hold & ~extrapolate & (future_difference_s >= 0.0) & (future_difference_s <= self.visual_state_future_tolerance_s)
+
+        extrapolation_s = np.minimum(age_s, self.moving_visual_extrapolation_limit_s)
+
+        position = np.where(
+            interpolate[:, :, None],
+            (1.0 - alpha)[:, :, None] * previous_position + alpha[:, :, None] * future_position,
+            np.where(
+                extrapolate[:, :, None],
+                previous_position + previous_velocity * extrapolation_s[:, :, None],
+                np.where(use_future[:, :, None], future_position, previous_position)
+            )
+        )
+        radius = np.where(interpolate, np.maximum(previous_radius, future_radius), np.where(use_future, future_radius, previous_radius))
+        uncertainty = np.where(
+            interpolate,
+            np.maximum(previous_uncertainty, future_uncertainty),
+            np.where(
+                hold,
+                previous_uncertainty + self.visual_extrapolation_uncertainty_rate * np.minimum(age_s, 5.0),
+                np.where(extrapolate, previous_uncertainty + self.visual_extrapolation_uncertainty_rate * age_s, future_uncertainty)
+            )
+        )
+        active = np.where(interpolate, previous_active | future_active, np.where(use_future, future_active, previous_active))
+
+        return {
+            'valid': interpolate | hold | extrapolate | use_future,
+            'position': position,
+            'radius': radius,
+            'uncertainty': uncertainty,
+            'active': active,
+        }
+
+    def find_geometric_candidates(self, directions):
+        """Visual objects that lie inside the sound direction cone of a clip.
+
+        Returns (candidates, statistics, closest object for diagnostics,
+        whether the geometry was evaluated at all).
+        """
+        geometry_stats = {
+            'direction_count': len(directions),
+            'sampled_direction_count': 0,
+            'invalid_directions': 0,
+            'tf_failures': 0,
+            'missing_visual_states': 0,
+            'tested_object_states': 0,
+            'behind_direction': 0,
+            'outside_cone': 0,
+            'inside_cone': 0,
+            'insufficient_support': 0
+        }
+
+        visual_candidates = []
+        closest_object_debug = None
+
+        if not directions:
+            return visual_candidates, geometry_stats, closest_object_debug, False
+
+        # State dictionaries are never modified after they are stored, so a
+        # shallow copy of each history is enough while holding the lock.
+        with self.wo_lock:
+            object_ids = [int(object_id) for object_id in self.visual_graph_nodes.keys()]
+            histories = [list(node['state_history']) for node in self.visual_graph_nodes.values()]
+
+        if not object_ids:
+            return visual_candidates, geometry_stats, closest_object_debug, False
+
+        if len(directions) > self.maximum_sst_samples_per_clip:
+            sampled_indices = np.linspace(0, len(directions) - 1, self.maximum_sst_samples_per_clip, dtype=np.int64)
+            directions = [directions[int(index)] for index in sampled_indices]
+
+        geometry_stats['sampled_direction_count'] = len(directions)
+
+        # Histories as time-sorted arrays, padded to the longest one.
+        object_count = len(object_ids)
+        state_capacity = max(1, max(len(history) for history in histories))
+        timestamps_ns = np.full((object_count, state_capacity), np.iinfo(np.int64).max, dtype=np.int64)
+        positions = np.zeros((object_count, state_capacity, 3), dtype=np.float64)
+        velocities = np.zeros((object_count, state_capacity, 3), dtype=np.float64)
+        radii = np.zeros((object_count, state_capacity), dtype=np.float64)
+        uncertainties = np.zeros((object_count, state_capacity), dtype=np.float64)
+        actives = np.zeros((object_count, state_capacity), dtype=bool)
+        state_counts = np.array([len(history) for history in histories], dtype=np.int64)
+
+        for object_index, history in enumerate(histories):
+            state_count = len(history)
+
+            if state_count == 0:
+                continue
+
+            history_ns = np.array([int(state['timestamp_ns']) for state in history], dtype=np.int64)
+            order = np.argsort(history_ns, kind='stable')
+
+            timestamps_ns[object_index, :state_count] = history_ns[order]
+            positions[object_index, :state_count] = np.array([state['position_map'] for state in history], dtype=np.float64).reshape(-1, 3)[order]
+            velocities[object_index, :state_count] = np.array([state['velocity_map'] for state in history], dtype=np.float64).reshape(-1, 3)[order]
+            radii[object_index, :state_count] = np.array([float(state['radius_m']) for state in history], dtype=np.float64)[order]
+            uncertainties[object_index, :state_count] = np.array([float(state['position_uncertainty_m']) for state in history], dtype=np.float64)[order]
+            actives[object_index, :state_count] = np.array([bool(state['active']) for state in history], dtype=bool)[order]
+
+        # Sound directions in the map frame. The transform lookup is the
+        # only step that has to be done one direction at a time.
+        direction_times_ns = np.array([int(direction_state['timestamp_ns']) for direction_state in directions], dtype=np.int64)
+        directions_mic = np.array([direction_state['direction_mic'] for direction_state in directions], dtype=np.float64).reshape(-1, 3)
+        direction_activities = np.array([float(direction_state.get('activity', 0.0)) for direction_state in directions], dtype=np.float64)
+
+        direction_norms = np.linalg.norm(directions_mic, axis=1)
+        direction_usable = direction_norms >= 1e-9
+        geometry_stats['invalid_directions'] += int(np.count_nonzero(~direction_usable))
+        directions_mic = directions_mic / np.where(direction_usable, direction_norms, 1.0)[:, None]
+
+        mic_positions_map = np.zeros((len(directions), 3), dtype=np.float64)
+        rotation_matrices = np.zeros((len(directions), 3, 3), dtype=np.float64)
+        has_transform = np.zeros(len(directions), dtype=bool)
+
+        for direction_index in np.nonzero(direction_usable)[0].tolist():
+            try:
+                mic_to_map = self.tf_buffer.lookup_transform(
+                    "walp/map",
+                    "box_mic",
+                    Time(nanoseconds=int(direction_times_ns[direction_index])),
+                    timeout=Duration(seconds=0.1),
+                )
+            except tf2_ros.TransformException:
+                geometry_stats['tf_failures'] += 1
+                continue
+
+            translation = mic_to_map.transform.translation
+            mic_positions_map[direction_index] = (translation.x, translation.y, translation.z)
+            rotation_matrices[direction_index] = self.quaternion_to_rotation_matrix(mic_to_map.transform.rotation)
+            has_transform[direction_index] = True
+
+        directions_map = np.einsum('kij,kj->ki', rotation_matrices, directions_mic)
+        direction_map_norms = np.linalg.norm(directions_map, axis=1)
+        geometry_stats['invalid_directions'] += int(np.count_nonzero(has_transform & (direction_map_norms < 1e-9)))
+
+        usable = has_transform & (direction_map_norms >= 1e-9)
+        query_ns = direction_times_ns[usable]
+        mic_positions_map = mic_positions_map[usable]
+        directions_map = directions_map[usable] / direction_map_norms[usable][:, None]
+
+        # The apex and axis of every search cone, kept for visualization.
+        geometry_stats['cone_origins_map'] = mic_positions_map
+        geometry_stats['cone_directions_map'] = directions_map
+        direction_activities = direction_activities[usable]
+
+        tested_counts = np.zeros(object_count, dtype=np.int64)
+        match_counts = np.zeros(object_count, dtype=np.int64)
+
+        if query_ns.size > 0:
+            # Every object against every direction: arrays of shape (O, K).
+            states = self.select_visual_states(timestamps_ns, positions, velocities, radii, uncertainties, actives, state_counts, query_ns)
+
+            geometry_stats['missing_visual_states'] += int(np.count_nonzero(~states['valid']))
+
+            tested = states['valid'] & states['active']
+            geometry_stats['tested_object_states'] += int(np.count_nonzero(tested))
+            tested_counts = tested.sum(axis=1)
+
+            cone_tangent = float(np.tan(np.deg2rad(self.sst_cone_half_angle_deg)))
+            mic_to_object = states['position'] - mic_positions_map[None, :, :]
+            object_distance = np.linalg.norm(mic_to_object, axis=2)
+            comparable = tested & (object_distance >= 1e-9)
+
+            forward_distance = np.sum(mic_to_object * directions_map[None, :, :], axis=2)
+            angle_deg = np.degrees(np.arccos(np.clip(forward_distance / np.where(object_distance >= 1e-9, object_distance, 1.0), -1.0, 1.0)))
+            closest_point_map = mic_positions_map[None, :, :] + forward_distance[:, :, None] * directions_map[None, :, :]
+            perpendicular_distance = np.linalg.norm(states['position'] - closest_point_map, axis=2)
+            cone_radius = forward_distance * cone_tangent
+            object_margin = states['radius'] + states['uncertainty']
+
+            if np.any(comparable):
+                # Smallest angle; ties resolved in direction order, then object order.
+                masked_angles = np.where(comparable, angle_deg, np.inf).T
+                closest_direction, closest_object = np.unravel_index(int(np.argmin(masked_angles)), masked_angles.shape)
+
+                closest_object_debug = {
+                    'world_object_id': int(object_ids[closest_object]),
+                    'direction_timestamp_ns': int(query_ns[closest_direction]),
+                    'angle_deg': float(angle_deg[closest_object, closest_direction]),
+                    'object_distance_m': float(object_distance[closest_object, closest_direction]),
+                    'forward_distance_m': float(forward_distance[closest_object, closest_direction]),
+                    'perpendicular_distance_m': float(perpendicular_distance[closest_object, closest_direction]),
+                    'allowed_distance_m': float(max(0.0, cone_radius[closest_object, closest_direction]) + object_margin[closest_object, closest_direction]),
+                }
+
+            # reject opposite vectors, then the cone check
+            behind = comparable & (forward_distance <= 0.0)
+            ahead = comparable & (forward_distance > 0.0)
+            allowed_distance = cone_radius + object_margin
+            outside = ahead & (perpendicular_distance > allowed_distance)
+            inside = ahead & ~outside
+
+            geometry_stats['behind_direction'] += int(np.count_nonzero(behind))
+            geometry_stats['outside_cone'] += int(np.count_nonzero(outside))
+            geometry_stats['inside_cone'] += int(np.count_nonzero(inside))
+
+            match_counts = inside.sum(axis=1)
+            angle_sums = np.where(inside, angle_deg, 0.0).sum(axis=1)
+            perpendicular_sums = np.where(inside, perpendicular_distance, 0.0).sum(axis=1)
+            forward_sums = np.where(inside, forward_distance, 0.0).sum(axis=1)
+            activity_sums = np.where(inside, direction_activities[None, :], 0.0).sum(axis=1)
+            normalized_distance = np.where(inside, perpendicular_distance / np.maximum(allowed_distance, 1e-9), np.inf)
+            best_direction = np.argmin(normalized_distance, axis=1)
+
+        for object_index, object_id in enumerate(object_ids):
+            tested_count = int(tested_counts[object_index])
+            match_count = int(match_counts[object_index])
+
+            if tested_count < self.minimum_geometry_test_count:
+                geometry_stats['insufficient_support'] += 1
+                continue
+
+            match_ratio = float(match_count) / float(tested_count)
+
+            if match_count == 0 or match_ratio < self.minimum_geometry_match_ratio:
+                geometry_stats['insufficient_support'] += 1
+                continue
+
+            visual_candidates.append({
+                'world_object_id': object_id,
+                'tested_count': tested_count,
+                'match_count': match_count,
+                'match_ratio': match_ratio,
+                'mean_angle_deg': float(angle_sums[object_index] / match_count),
+                'mean_perpendicular_distance_m': float(perpendicular_sums[object_index] / match_count),
+                'mean_forward_distance_m': float(forward_sums[object_index] / match_count),
+                'mean_sst_activity': float(activity_sums[object_index] / match_count),
+                'best_match_timestamp_ns': int(query_ns[best_direction[object_index]])
+            })
+
+        visual_candidates.sort(key=lambda candidate: (-candidate['match_ratio'], candidate['mean_angle_deg'], candidate['mean_perpendicular_distance_m']))
+
+        return visual_candidates, geometry_stats, closest_object_debug, True
+
+    def score_visual_candidates(self, audio_observation, audio_feature, audio_node_id, visual_candidates):
+        """Compare the crop of every geometric candidate with the audio clip.
+
+        Returns the candidates that have a usable crop, with their
+        similarities and scores, eligible ones first.
+        """
+        if not visual_candidates:
+            return []
+
+        audio_obs_id = audio_observation['audio_obs_id']
+        audio_start_ns = int(audio_observation["start_ns"])
+        audio_end_ns = int(audio_observation["end_ns"])
+        maximum_crop_time_difference_s = 0.5 * float(audio_observation["duration_sec"]) + self.visual_crop_latency_allowance_s
+
+        with self.obs_lock:
+            cached_per_candidate = [list(self.obs_cache.get(int(candidate["world_object_id"]), [])) for candidate in visual_candidates]
+
+        # Select the visual observation nearest to the geometric direction
+        # match. A crop captured anywhere inside this audio clip is
+        # temporally valid.
+        selected = []
+
+        for candidate, cached_observations in zip(visual_candidates, cached_per_candidate):
+            if not cached_observations:
+                self.get_logger().info(f"Crop timing obs={audio_obs_id}: object={candidate['world_object_id']}, no cached visual observations")
+                continue
+
+            geometry_timestamp_ns = int(candidate["best_match_timestamp_ns"])
+            crop_times_ns = np.array([int(observation["timestamp_ns"]) for observation in cached_observations], dtype=np.int64)
+            nearest_index = int(np.argmin(np.abs(crop_times_ns - geometry_timestamp_ns)))
+            crop_timestamp_ns = int(crop_times_ns[nearest_index])
+
+            time_difference_s = abs(crop_timestamp_ns - geometry_timestamp_ns) / 1e9
+            crop_inside_audio_interval = audio_start_ns <= crop_timestamp_ns <= audio_end_ns
+            crop_accepted = crop_inside_audio_interval or time_difference_s <= maximum_crop_time_difference_s
+
+            self.get_logger().info(
+                f"Crop timing obs={audio_obs_id}: "
+                f"object={candidate['world_object_id']}, "
+                f"difference={time_difference_s:.3f}s, "
+                f"inside_clip={crop_inside_audio_interval}, "
+                f"limit={maximum_crop_time_difference_s:.3f}s, "
+                f"accepted={crop_accepted}"
+            )
+
+            if crop_accepted:
+                selected.append((candidate, cached_observations[nearest_index]))
+
+        # The image embedding of a crop does not depend on the audio clip,
+        # so it is computed once and kept with the cached observation. Only
+        # crops that were not embedded before go through the image head.
+        pending_observations = []
+        pending_tensors = []
+
+        for _, visual_observation in selected:
+            if 'image_feature' in visual_observation:
+                continue
+
+            image_tensor = self.decode_crop_tensor(visual_observation)
+
+            if image_tensor is None:
+                visual_observation['image_feature'] = None
+                continue
+
+            pending_observations.append(visual_observation)
+            pending_tensors.append(image_tensor)
+
+        if pending_tensors:
+            image_batch = torch.stack(pending_tensors, dim=0).to(self.aclp.device)
+            with torch.no_grad():
+                ((_, new_image_features, _), _), _ = self.aclp(image=image_batch)
+
+            new_image_features = new_image_features / torch.linalg.norm(new_image_features, dim=-1, keepdim=True).clamp_min(1e-9)
+            new_image_features = new_image_features.detach().cpu()
+
+            # Per-crop baseline: how similar the crop is to sounds that
+            # carry no meaning.
+            if self.reference_audio_features is not None:
+                new_baselines = (new_image_features @ self.reference_audio_features.detach().cpu().T).mean(dim=1).numpy()
+            else:
+                new_baselines = np.zeros(len(pending_observations), dtype=np.float32)
+
+            for visual_observation, image_feature, baseline_similarity in zip(pending_observations, new_image_features, new_baselines):
+                visual_observation['baseline_similarity'] = float(baseline_similarity)
+                visual_observation['image_feature'] = image_feature
+
+        scored = [(candidate, visual_observation) for candidate, visual_observation in selected if visual_observation.get('image_feature') is not None]
+
+        if not scored:
+            return []
+
+        audioclip_candidates = [
+            dict(
+                candidate,
+                visual_observation_timestamp_ns=int(visual_observation['timestamp_ns']),
+                visual_label=str(visual_observation['label']),
+                visual_confidence=float(visual_observation['confidence'])
+            )
+            for candidate, visual_observation in scored
+        ]
+
+        # Compare every candidate crop with the audio clip itself.
+        image_features = torch.stack([visual_observation['image_feature'] for _, visual_observation in scored], dim=0)
+        normalized_audio_feature = audio_feature.detach().cpu()
+        normalized_audio_feature = normalized_audio_feature / torch.linalg.norm(normalized_audio_feature).clamp_min(1e-9)
+
+        raw_similarities = (image_features @ normalized_audio_feature).numpy().astype(np.float64)
+        baseline_similarities = np.array([visual_observation['baseline_similarity'] for _, visual_observation in scored], dtype=np.float64)
+        centered_similarities = raw_similarities - baseline_similarities
+
+        clip_end_ns = int(audio_observation['end_ns'])
+        evidence_window_ns = int(self.semantic_evidence_window_s * 1e9)
+        similarity_history = self.audio_graph_nodes[audio_node_id].setdefault('visual_similarity_history', {})
+
+        for candidate, audio_image_similarity, baseline_similarity, centered_similarity in zip(
+            audioclip_candidates, raw_similarities.tolist(), baseline_similarities.tolist(), centered_similarities.tolist()
+        ):
+            # Mean over the recent clips of this audio node and this visual
+            # object, including the current one.
+            object_history = similarity_history.setdefault(int(candidate['world_object_id']), deque(maxlen=self.semantic_evidence_max_clips))
+            object_history.append((clip_end_ns, centered_similarity))
+            recent_similarities = [value for timestamp_ns, value in object_history if 0 <= clip_end_ns - int(timestamp_ns) <= evidence_window_ns]
+            smoothed_similarity = float(np.mean(recent_similarities))
+
+            candidate['audio_image_similarity'] = audio_image_similarity
+            candidate['baseline_similarity'] = baseline_similarity
+            candidate['centered_similarity'] = centered_similarity
+            candidate['smoothed_similarity'] = smoothed_similarity
+            candidate['evidence_count'] = len(recent_similarities)
+            candidate['semantically_eligible'] = bool(smoothed_similarity >= self.minimum_centered_audio_image_similarity)
+
+            # An association needs both semantic and spatial support
+            candidate['association_score'] = max(smoothed_similarity, 0.0) * float(candidate['match_ratio'])
+
+        # Forget the evidence of objects that were not compared with this
+        # node for longer than the window.
+        for stored_object_id in [
+            object_id for object_id, object_history in similarity_history.items()
+            if clip_end_ns - int(object_history[-1][0]) > evidence_window_ns
+        ]:
+            del similarity_history[stored_object_id]
+
+        # Eligible candidates first, then by joint score.
+        audioclip_candidates.sort(key=lambda candidate: (not candidate['semantically_eligible'], -candidate['association_score'], candidate['mean_angle_deg']))
+
+        return audioclip_candidates
+
+    def build_reference_audio_features(self):
+        """Embeddings of meaningless sounds, used to centre audio-image cosines."""
+        sample_count = int(self.reference_audio_duration_s * self.audioclip_sample_rate)
+        time_s = np.arange(sample_count, dtype=np.float64) / float(self.audioclip_sample_rate)
+        generator = np.random.default_rng(0)
+
+        white_noise = generator.standard_normal(sample_count)
+        spectrum = np.fft.rfft(white_noise)
+        frequencies = np.fft.rfftfreq(sample_count, d=1.0 / float(self.audioclip_sample_rate))
+        frequencies[0] = frequencies[1]
+
+        signals = [
+            white_noise,
+            np.fft.irfft(spectrum / np.sqrt(frequencies), n=sample_count),  # pink noise
+            np.fft.irfft(spectrum / frequencies, n=sample_count),           # brown noise
+            np.sin(2.0 * np.pi * 440.0 * time_s),                             # pure tone
+            np.sin(2.0 * np.pi * (100.0 + 0.5 * (8000.0 - 100.0) / self.reference_audio_duration_s * time_s) * time_s),  # sweep
+        ]
+
+        try:
+            clips = []
+            for signal in signals:
+                signal = signal - np.mean(signal)
+                signal = 0.1 * signal / max(float(np.sqrt(np.mean(signal ** 2))), 1e-12)
+                clips.append(self.prepare_audio_for_model(np.clip(signal, -1.0, 1.0).astype(np.float32), self.audioclip_sample_rate))
+
+            audio = self.audio_transforms(np.stack(clips, axis=0)).unsqueeze(dim=1)
+
+            with torch.no_grad():
+                ((features, _, _), _), _ = self.aclp(audio=audio)
+
+            return (features / torch.linalg.norm(features, dim=-1, keepdim=True).clamp_min(1e-9)).detach()
+        except Exception as error:
+            self.get_logger().error(f"Reference sounds unavailable, audio-image similarities are not centred: {error}")
+            return None
+
+    def decode_crop_tensor(self, visual_observation):
+        compressed_data = np.frombuffer(bytes(visual_observation['crop'].data), dtype=np.uint8)
+
+        # cv2.imdecode raises on an empty buffer.
+        if compressed_data.size == 0:
+            return None
+
+        crop_bgr = cv2.imdecode(compressed_data, cv2.IMREAD_COLOR)
+
+        if crop_bgr is None or crop_bgr.size == 0:
+            return None
+
+        crop_pil = Image.fromarray(cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB))
+
+        # Pad to a square with the CLIP mean colour. Resizing the short side
+        # and centre-cropping would keep only the middle of an elongated
+        # crop, e.g. the torso of a standing person without the head.
+        side = max(crop_pil.size)
+        square = Image.new('RGB', (side, side), (124, 116, 104))
+        square.paste(crop_pil, ((side - crop_pil.size[0]) // 2, (side - crop_pil.size[1]) // 2))
+
+        return self.image_transforms(square)
+
+    def build_search_cone_marker(self, node, stamp):
+        """Red 2D area covered by the search cones of an audio node, or None.
+
+        Every sampled sound direction of the node's latest clip has its own
+        cone (the same apex, axis and half angle as in the geometric test).
+        Their combined area is drawn flat in the horizontal plane at the
+        height of the microphone. Display only.
+        """
+        origins = node.get('search_cone_origins_map')
+        directions = node.get('search_cone_directions_map')
+
+        if origins is None or directions is None or len(origins) == 0:
+            return None
+
+        # Project the cone axes onto the horizontal plane. An axis that
+        # points almost straight up or down has no direction there.
+        horizontal = np.asarray(directions, dtype=np.float64)[:, :2]
+        horizontal_norms = np.linalg.norm(horizontal, axis=1)
+        drawable = horizontal_norms >= 1e-3
+
+        if not np.any(drawable):
+            return None
+
+        # The cones of one clip overlap almost completely, and overlapping
+        # transparent triangles add up to an opaque colour. They are drawn
+        # instead as one shape that covers all of them: a sector from the
+        # mean apex spanning every sampled bearing widened by the half
+        # angle, made of triangles that do not overlap.
+        apex = np.mean(np.asarray(origins, dtype=np.float64)[drawable], axis=0)
+        axes = horizontal[drawable] / horizontal_norms[drawable][:, None]
+
+        bearings = np.arctan2(axes[:, 1], axes[:, 0])
+        mean_axis = np.mean(axes, axis=0)
+        reference_bearing = float(np.arctan2(mean_axis[1], mean_axis[0])) if np.linalg.norm(mean_axis) >= 1e-6 else float(bearings[0])
+        relative_bearings = np.angle(np.exp(1j * (bearings - reference_bearing)))
+
+        half_angle = float(np.deg2rad(self.sst_cone_half_angle_deg))
+        start_bearing = reference_bearing + float(np.min(relative_bearings)) - half_angle
+        end_bearing = reference_bearing + float(np.max(relative_bearings)) + half_angle
+        end_bearing = min(end_bearing, start_bearing + 2.0 * np.pi)
+
+        # The sector reaches as far as the corners of a single drawn cone;
+        # its far edge is an arc in steps of at most 2 degrees.
+        length = float(self.search_cone_visualization_length_m) / np.cos(half_angle)
+        step_count = max(1, int(np.ceil((end_bearing - start_bearing) / np.deg2rad(2.0))))
+        edge_bearings = np.linspace(start_bearing, end_bearing, step_count + 1)
+        edge_points = apex[:2] + length * np.stack([np.cos(edge_bearings), np.sin(edge_bearings)], axis=1)
+
+        marker = Marker()
+        marker.header.stamp = stamp
+        marker.header.frame_id = "walp/map"
+        marker.ns = "audio_search_cones"
+        marker.id = int(node["audio_node_id"])
+        marker.type = Marker.TRIANGLE_LIST
+        marker.action = Marker.ADD
+        marker.pose.orientation.w = 1.0
+        marker.scale.x = 1.0
+        marker.scale.y = 1.0
+        marker.scale.z = 1.0
+        marker.color.r = 1.0
+        marker.color.g = 0.0
+        marker.color.b = 0.0
+        marker.color.a = float(self.search_cone_visualization_alpha)
+
+        # A fan of triangles from the apex, each drawn once.
+        apex_point = Point(x=float(apex[0]), y=float(apex[1]), z=float(apex[2]))
+        edge = [Point(x=float(x), y=float(y), z=float(apex[2])) for x, y in edge_points.tolist()]
+
+        for first_point, second_point in zip(edge[:-1], edge[1:]):
+            marker.points.extend([apex_point, first_point, second_point])
+
+        return marker
+
+    def drop_stale_messages(self):
+        """Skip waiting clips that a newer waiting clip already replaces.
+
+        A waiting message is outdated when, for every separation channel it
+        contains, a message further back in the line holds a newer clip of
+        that channel. The newest clip of every channel is always kept, so
+        no sound source is lost; only the backlog is skipped.
+        """
+        if not self.drop_stale_clips or len(self.pending_messages) < 2:
+            return
+
+        newer_channels = set()
+        kept_messages = []
+        dropped_observation_ids = []
+
+        # From the newest message to the oldest.
+        for message in reversed(self.pending_messages):
+            message_channels = {int(observation['channel_idx']) for observation in message[1]}
+
+            if message_channels <= newer_channels:
+                dropped_observation_ids.extend(int(observation['audio_obs_id']) for observation in message[1])
+                # The message was taken from the queue and is not processed.
+                self.audioclip_q.task_done()
+                continue
+
+            newer_channels |= message_channels
+            kept_messages.append(message)
+
+        if dropped_observation_ids:
+            self.pending_messages = deque(reversed(kept_messages))
+            self.get_logger().warning(
+                f"Processing is behind: skipped {len(dropped_observation_ids)} outdated audio observation(s) "
+                f"{sorted(dropped_observation_ids)}, {len(self.pending_messages)} message(s) left to process"
+            )
+
     def inference_thread(self):
         while rclpy.ok():
-            minibatch = []
-            sstlist = []
+            # Wait for a message only when nothing is left from earlier.
+            if not self.pending_messages:
+                try:
+                    self.pending_messages.append(self.audioclip_q.get(timeout=1.0))
+                except queue.Empty:
+                    continue
 
-            self.get_logger().info(f'Trying to get from queue...')
-            sss_header, data, audio_observations = self.audioclip_q.get()
-            audio = self.audio_transforms(data)
-            
+            # Take everything that arrived while the previous clip was being
+            # processed, then skip the clips that are already outdated.
+            while True:
+                try:
+                    self.pending_messages.append(self.audioclip_q.get_nowait())
+                except queue.Empty:
+                    break
+
+            self.drop_stale_messages()
+            sss_header, audio_observations = self.pending_messages.popleft()
+
             try:
                 self.get_logger().info(f'Starting inference...')
+                # Bring every clip to the input convention of AudioCLIP and
+                # zero-pad to a common length so that they can be batched.
+                model_clips = [self.prepare_audio_for_model(observation['audio'], observation['sample_rate']) for observation in audio_observations]
+                data = np.zeros((len(model_clips), max(clip.size for clip in model_clips)), dtype=np.float32)
+                for clip_index, clip in enumerate(model_clips):
+                    data[clip_index, :clip.size] = clip
+
+                audio = self.audio_transforms(data)
                 # audio = torch.stack(minibatch)
                 # audio = audio.squeeze(dim=0)
                 audio = audio.unsqueeze(dim=1)
@@ -920,97 +1907,80 @@ class AudioCLIPSub(Node):
                 self.get_logger().info(f"Raw cosine similarities: {raw_cosine}")
                 confidence = logits_audio_text.softmax(dim=1)
                 source_counter = 0
-                marker_array = MarkerArray()
-                offset_text = 0.0
                 assigned_node_ids = []
-                batch_visited_nodes = set()
+                label_count = len(self.LABELS)
+                classification_texts = []
+
+                # First pass: embedding and label of every observation.
                 for audio_idx in range(audio_features.size(0)):
-                    # get top most similar results
-                    conf_values, ids = confidence[audio_idx].topk(audio_features.size(0))
+                    # get top most similar results (k is bounded by the number
+                    # of labels, not by the number of sources in the batch)
+                    conf_values, ids = confidence[audio_idx].topk(label_count)
 
                     # format output strings
                     query = f'{audio_idx} ->\t'
-                    results = ', '.join([f'{self.LABELS[i]:>5s} ({v:06.2%})' for v, i in zip(conf_values, ids)])
+                    results = ', '.join([f'{self.LABELS[int(i)]:>5s} ({float(v):06.2%})' for v, i in zip(conf_values, ids)])
+                    classification_texts.append(query + results)
+
+                    best_label_index = int(ids[0])
+                    best_raw_similarity = float(raw_cosine[audio_idx, best_label_index])
 
                     # update audio info
                     audio_observations[audio_idx]['audioclip_embeddings'] = audio_features[audio_idx].detach().cpu().numpy().astype(np.float32)
-                    audio_observations[audio_idx]['label'] = str(self.LABELS[ids[0]])
-                    audio_observations[audio_idx]['label_confidence'] = float(conf_values[0])
 
-                    # create or update audio graph node
-                    best_node_id = None
-                    # best_cost = float('inf')
-                    best_cost = 0.3
-
-                    candidate_costs = {}
-                    rejected_node_ids = []
-                    excluded_node_ids = []
-                    available_nodes = []
-
-                    for candidate_node_id, node in self.audio_graph_nodes.items():
-                        if candidate_node_id in batch_visited_nodes:
-                            excluded_node_ids.append(candidate_node_id)
-                            continue
-
-                        available_nodes.append((candidate_node_id, node))
-
-                    observation_source_id = int(audio_observations[audio_idx]["odas_source_id"])
-                    observation_channel = int(audio_observations[audio_idx]["channel_idx"])
-                    observation_end_ns = int(audio_observations[audio_idx]["end_ns"])
-
-                    source_id_priority_timeout_ns = int(self.odas_source_id_priority_timeout_s * 1e9)
-                    source_id_nodes = []
-
-                    for candidate_node_id, node in available_nodes:
-                        source_last_seen_ns = node.get("odas_source_last_seen_ns", {}).get(observation_source_id)
-
-                        if source_last_seen_ns is None: continue
-
-                        source_id_age_ns = observation_end_ns - int(source_last_seen_ns)
-
-                        # Reject an ID recorded in the future, which would indicate
-                        # out-of-order observations, and reject an old ID that ODAS
-                        # may have reassigned to another source.
-                        if 0 <= source_id_age_ns <= source_id_priority_timeout_ns:
-                            source_id_nodes.append((candidate_node_id, node))
-
-                    channel_nodes = [
-                        (candidate_node_id, node)
-                        for candidate_node_id, node in available_nodes
-                        if int(node["latest_channel_idx"])
-                        == observation_channel
-                    ]
-
-                    if source_id_nodes:
-                        candidate_pool = source_id_nodes
-                        association_mode = "odas_source_id"
-
-                    elif channel_nodes:
-                        # Temporary fallback for stationary recordings.
-                        # This restores continuity when ODAS changes its source ID
-                        # but continues using the same output channel.
-                        candidate_pool = channel_nodes
-                        association_mode = "channel_continuity"
-
+                    if best_raw_similarity < self.minimum_audio_text_similarity:
+                        # None of the labels describes this clip.
+                        audio_observations[audio_idx]['label'] = self.unknown_label
+                        audio_observations[audio_idx]['label_confidence'] = 1.0
+                        audio_observations[audio_idx]['label_scores'] = {self.unknown_label: 1.0}
                     else:
-                        # Do not evaluate every unrelated node using embeddings alone.
-                        candidate_pool = []
-                        association_mode = "new_audio_source"
+                        audio_observations[audio_idx]['label'] = str(self.LABELS[best_label_index])
+                        audio_observations[audio_idx]['label_confidence'] = float(conf_values[0])
+                        audio_observations[audio_idx]['label_scores'] = {
+                            str(self.LABELS[label_index]): float(confidence[audio_idx, label_index])
+                            for label_index in range(label_count)
+                        }
 
-                    best_node_id = None
-                    best_cost = 0.3
+                # Match the whole batch to the existing audio nodes at once.
+                assignments = self.assign_observations_to_nodes(audio_observations)
 
-                    for candidate_node_id, node in candidate_pool:
-                        cost = self._evaluate_node(node, audio_observations[audio_idx])
+                # Second pass: create or update audio graph nodes and associate
+                # them with visual nodes.
+                for audio_idx in range(audio_features.size(0)):
+                    assignment = assignments[audio_idx]
+                    association_mode = assignment['mode']
+                    best_node_id = assignment['node_id']
 
-                        if cost is None:
-                            rejected_node_ids.append(candidate_node_id)
-                            continue
-                        candidate_costs[candidate_node_id] = cost
+                    if assignment['stale']:
+                        self.get_logger().warning(
+                            f"Skipping duplicate or out-of-order audio observation: "
+                            f"obs={audio_observations[audio_idx]['audio_obs_id']}, "
+                            f"ODAS={audio_observations[audio_idx]['odas_source_id']}, "
+                            f"rejected={assignment['rejected']}"
+                        )
+                        continue
 
-                        if cost < best_cost:
-                            best_cost = cost
-                            best_node_id = candidate_node_id
+                    # Label what is left of the clip after removing the content
+                    # of concurrent, stronger sources (separation leakage).
+                    audio_observations[audio_idx]['raw_label'] = str(audio_observations[audio_idx]['label'])
+                    residual_embedding, leakage_node_ids = self.remove_concurrent_source_leakage(audio_observations[audio_idx], best_node_id)
+
+                    if residual_embedding is not None:
+                        residual_label, residual_confidence, residual_scores, residual_cosines = self.classify_audio_embedding(
+                            residual_embedding,
+                            presence_embedding=audio_observations[audio_idx]['audioclip_embeddings']
+                        )
+
+                        self.get_logger().info(
+                            f"Leakage obs={audio_observations[audio_idx]['audio_obs_id']}: "
+                            f"removed content of audio nodes {leakage_node_ids}, "
+                            f"label {audio_observations[audio_idx]['raw_label']} -> {residual_label}, "
+                            f"remaining cosines={np.round(residual_cosines, 4).tolist()}"
+                        )
+
+                        audio_observations[audio_idx]['label'] = residual_label
+                        audio_observations[audio_idx]['label_confidence'] = residual_confidence
+                        audio_observations[audio_idx]['label_scores'] = residual_scores
 
                     audio_node_id = -1
                     if best_node_id is None:
@@ -1019,30 +1989,35 @@ class AudioCLIPSub(Node):
                         self.create_new_node(audio_observations[audio_idx])
 
                         self.get_logger().warning(
-                            f"Creating new audio node: "
+                            f"Creating new audio node {audio_node_id}: "
                             f"obs={audio_observations[audio_idx]['audio_obs_id']}, "
                             f"label={audio_observations[audio_idx]['label']}, "
                             f"ODAS={audio_observations[audio_idx]['odas_source_id']}, "
-                            f"candidate_costs={candidate_costs}, "
-                            f"rejected={rejected_node_ids}, "
-                            f"batch_excluded={excluded_node_ids}, "
-                            f"new_node_cost={best_cost:.3f}"
+                            f"channel={audio_observations[audio_idx]['channel_idx']}, "
+                            f"candidate_costs={assignment['candidate_costs']}, "
+                            f"rejected={assignment['rejected']}"
                         )
                     else:
                         # update existing node
                         audio_node_id = int(best_node_id)
                         node = self.audio_graph_nodes[audio_node_id]
 
-                        observed_label = str(audio_observations[audio_idx]['label'])
-                        observed_confidence = float(audio_observations[audio_idx]['label_confidence'])
+                        # Accumulate the label evidence with a forgetting
+                        # factor so that an early misclassification, or a
+                        # change of the sound, does not fix the label forever.
+                        for stored_label in list(node['label_scores'].keys()):
+                            node['label_scores'][stored_label] *= self.audio_label_score_decay
 
-                        node['label_scores'][observed_label] = node['label_scores'].get(observed_label, 0.0) + observed_confidence
+                        for observed_label, observed_score in audio_observations[audio_idx]['label_scores'].items():
+                            node['label_scores'][observed_label] = node['label_scores'].get(observed_label, 0.0) + float(observed_score)
+
                         node['label'] = max(node['label_scores'], key=node['label_scores'].get)
 
                         total_label_score = sum(node['label_scores'].values())
 
                         node['label_confidence'] = node['label_scores'][node['label']] / max(total_label_score, 1e-9)
                         node['audio_obs_id'] = int(audio_observations[audio_idx]['audio_obs_id'])
+                        node['observation_count'] = int(node.get('observation_count', 1)) + 1
 
                         current_source_id = int(audio_observations[audio_idx]["odas_source_id"])
                         current_observation_end_ns = int(audio_observations[audio_idx]["end_ns"])
@@ -1056,219 +2031,41 @@ class AudioCLIPSub(Node):
                         for stored_source_id, last_seen_ns in list(node["odas_source_last_seen_ns"].items()):
                             if int(last_seen_ns) < source_id_cutoff_ns:
                                 del node["odas_source_last_seen_ns"][stored_source_id]
-                        
+
                         node['latest_channel_idx'] = audio_observations[audio_idx]['channel_idx']
                         node['last_seen_ns'] = audio_observations[audio_idx]['end_ns']
                         node['sample_rate'] = audio_observations[audio_idx]['sample_rate']
                         node['duration_sec'] = audio_observations[audio_idx]['duration_sec']
                         node['odas_directions'] = audio_observations[audio_idx]['odas_directions'].copy()
                         node['audio'] = audio_observations[audio_idx]['audio'].copy()
-                        node['audioclip_embeddings'] = audio_observations[audio_idx]['audioclip_embeddings'].copy()
-                        # node['label'] = str(audio_observations[audio_idx]['label'])
-                        # node['label_confidence'] = audio_observations[audio_idx]['label_confidence']
+
+                        # Smooth the node embedding instead of replacing it, so
+                        # that one atypical clip does not change the identity
+                        # that later clips are compared against.
+                        smoothing = float(self.audio_node_embedding_smoothing)
+                        blended_embedding = smoothing * np.asarray(node['audioclip_embeddings'], dtype=np.float32) \
+                            + (1.0 - smoothing) * audio_observations[audio_idx]['audioclip_embeddings']
+                        blended_norm = float(np.linalg.norm(blended_embedding))
+
+                        if blended_norm > 1e-9:
+                            node['audioclip_embeddings'] = (blended_embedding / blended_norm).astype(np.float32)
+                        else:
+                            node['audioclip_embeddings'] = audio_observations[audio_idx]['audioclip_embeddings'].copy()
+
                         node['active'] = True
-                        # node['past_observations'].append(audio_observations[audio_idx])
+                        node['latest_raw_label'] = str(audio_observations[audio_idx]['raw_label'])
 
                     audio_observations[audio_idx]['audio_node_id'] = int(audio_node_id)
                     assigned_node_ids.append(audio_node_id)
-                    batch_visited_nodes.add(audio_node_id)
 
                     # TODO: associate audio nodes to visual nodes
                     # Get geometrically feasible visual candidates that fall inside the sound direction cone
-                    directions = audio_observations[audio_idx].get('odas_directions', [])
+                    visual_candidates, geometry_stats, closest_object_debug, geometry_evaluated = self.find_geometric_candidates(
+                        audio_observations[audio_idx].get('odas_directions', [])
+                    )
 
-                    geometry_stats = {
-                        'direction_count': len(directions),
-                        'sampled_direction_count': 0,
-                        'invalid_directions': 0,
-                        'tf_failures': 0,
-                        'missing_visual_states': 0,
-                        'tested_object_states': 0,
-                        'behind_direction': 0,
-                        'outside_cone': 0,
-                        'inside_cone': 0,
-                        'insufficient_support': 0
-                    }
-
-                    visual_candidates = []
-                    closest_object_debug = None
-
-                    if directions:
-                        with self.wo_lock:
-                            visual_histories = {
-                                int(object_id): [
-                                    {
-                                        'timestamp_ns': int(state['timestamp_ns']),
-                                        'position_map': np.asarray(state['position_map'], dtype=np.float64).copy(),
-                                        'velocity_map': np.asarray(state['velocity_map'], dtype=np.float64).copy(),
-                                        'radius_m': float(state['radius_m']),
-                                        'position_uncertainty_m': float(state['position_uncertainty_m']),
-                                        'active': bool(state['active']),
-                                    }
-                                    for state in node['state_history']
-                                ]
-                                for object_id, node in self.visual_graph_nodes.items()
-                            }
-
-                        if visual_histories:
-                            if len(directions) > self.maximum_sst_samples_per_clip:
-                                sampled_indices = np.linspace(0, len(directions) - 1, self.maximum_sst_samples_per_clip, dtype=np.int64)
-                                directions = [directions[int(index)] for index in sampled_indices]
-                                geometry_stats['sampled_direction_count'] = len(directions)
-
-                            object_stats = {
-                                object_id: {
-                                    'world_object_id': object_id,
-                                    'tested_count': 0,
-                                    'match_count': 0,
-                                    'angles_deg': [],
-                                    'perpendicular_distances_m': [],
-                                    'forward_distances_m': [],
-                                    'activities': [],
-                                    'best_normalized_distance': float('inf'),
-                                    'best_match_timestamp_ns': None,
-                                }
-                                for object_id in visual_histories
-                            }
-
-                            cone_angle_rad = np.deg2rad(self.sst_cone_half_angle_deg)
-
-                            for direction_state in directions:
-                                timestamp_ns = int(direction_state["timestamp_ns"])
-                                direction_mic = np.asarray(direction_state["direction_mic"], dtype=np.float64)
-                                direction_norm = np.linalg.norm(direction_mic)
-
-                                if direction_norm < 1e-9:
-                                    geometry_stats['invalid_directions'] += 1
-                                    continue
-
-                                direction_mic /= direction_norm
-
-                                try:
-                                    mic_to_map = self.tf_buffer.lookup_transform(
-                                        "walp/map",
-                                        "box_mic",
-                                        Time(nanoseconds=timestamp_ns),
-                                        timeout=Duration(seconds=0.1),
-                                    )
-                                except tf2_ros.TransformException:
-                                    geometry_stats['tf_failures'] += 1
-                                    continue
-
-                                translation = mic_to_map.transform.translation
-                                mic_position_map = np.array([translation.x, translation.y, translation.z], dtype=np.float64)
-                                rotation_matrix = self.quaternion_to_rotation_matrix(mic_to_map.transform.rotation)
-
-                                direction_map = rotation_matrix @ direction_mic
-                                direction_map_norm = np.linalg.norm(direction_map)
-
-                                if direction_map_norm < 1e-9:
-                                    geometry_stats['invalid_directions'] += 1
-                                    continue
-
-                                direction_map /= direction_map_norm
-
-                                for object_id, state_history in visual_histories.items():
-                                    state = self.select_visual_state(state_history=state_history, timestamp_ns=timestamp_ns)
-
-                                    if state is None:
-                                        geometry_stats['missing_visual_states'] += 1
-                                        continue
-
-                                    if not state.get('active', False):
-                                        continue
-
-                                    geometry_stats['tested_object_states'] += 1
-
-                                    candidate_stats = object_stats[object_id]
-                                    candidate_stats['tested_count'] += 1
-
-                                    object_position_map = state['position_map']
-                                    mic_to_object = object_position_map - mic_position_map
-                                    object_distance = float(np.linalg.norm(mic_to_object))
-
-                                    if object_distance < 1e-9: continue
-
-                                    object_direction_map = mic_to_object / object_distance
-                                    direction_cosine = float(np.clip(np.dot(object_direction_map, direction_map), -1.0, 1.0))
-                                    full_angle_deg = float(np.degrees(np.arccos(direction_cosine)))
-
-                                    forward_distance = float(np.dot(mic_to_object, direction_map))  # calculate the directions between the visual object and audio
-                                    closest_point_map =  mic_position_map + forward_distance * direction_map
-                                    perpendicular_distance = float(np.linalg.norm(object_position_map - closest_point_map))
-                                    diagnostic_cone_radius = max(0.0, forward_distance * np.tan(cone_angle_rad))
-                                    diagnostic_allowed_distance = diagnostic_cone_radius + float(state['radius_m']) + float(state['position_uncertainty_m'])
-
-                                    if closest_object_debug is None or full_angle_deg < closest_object_debug['angle_deg']:
-                                        closest_object_debug = {
-                                            'world_object_id': int(object_id),
-                                            'direction_timestamp_ns': int(timestamp_ns),
-                                            'angle_deg': full_angle_deg,
-                                            'object_distance_m': object_distance,
-                                            'forward_distance_m': forward_distance,
-                                            'perpendicular_distance_m': perpendicular_distance,
-                                            'allowed_distance_m': diagnostic_allowed_distance,
-                                        }
-                                    
-                                    if forward_distance <= 0.0:
-                                        geometry_stats['behind_direction'] += 1
-                                        continue    # reject opposite vectors
-
-                                    # closest_point_map = mic_position_map + forward_distance * direction_map
-                                    # perpendicular_distance = float(np.linalg.norm(object_position_map - closest_point_map))
-
-                                    # cone check
-                                    cone_radius = forward_distance * np.tan(cone_angle_rad)
-                                    allowed_distance = cone_radius + float(state['radius_m']) + float(state['position_uncertainty_m'])
-
-                                    if perpendicular_distance > allowed_distance:
-                                        geometry_stats['outside_cone'] += 1
-                                        continue
-                                        
-                                    geometry_stats['inside_cone'] += 1
-
-                                    cosine_angle = np.clip(forward_distance / object_distance, -1.0, 1.0)
-                                    angle_deg = float(np.degrees(np.arccos(cosine_angle)))
-                                    normalized_distance = perpendicular_distance / max(allowed_distance, 1e-9)
-
-                                    candidate_stats['match_count'] += 1
-                                    candidate_stats['angles_deg'].append(angle_deg)
-                                    candidate_stats['perpendicular_distances_m'].append(perpendicular_distance)
-                                    candidate_stats['forward_distances_m'].append(forward_distance)
-                                    candidate_stats['activities'].append(float(direction_state.get('activity', 0.0)))
-
-                                    if normalized_distance < candidate_stats['best_normalized_distance']:
-                                        candidate_stats['best_normalized_distance'] = normalized_distance
-                                        candidate_stats['best_match_timestamp_ns'] = timestamp_ns
-
-                            for object_id, evidence in object_stats.items():
-                                tested_count = evidence['tested_count']
-                                match_count = evidence['match_count']
-
-                                if tested_count < self.minimum_geometry_test_count:
-                                    geometry_stats['insufficient_support'] += 1
-                                    continue
-
-                                match_ratio = float(match_count) / float(tested_count)
-
-                                if match_count == 0 or match_ratio < self.minimum_geometry_match_ratio:
-                                    geometry_stats['insufficient_support'] += 1
-                                    continue
-
-                                visual_candidates.append({
-                                    'world_object_id': object_id,
-                                    'tested_count': tested_count,
-                                    'match_count': match_count,
-                                    'match_ratio': match_ratio,
-                                    'mean_angle_deg': float(np.mean(evidence['angles_deg'])),
-                                    'mean_perpendicular_distance_m': float(np.mean(evidence['perpendicular_distances_m'])),
-                                    'mean_forward_distance_m': float(np.mean(evidence['forward_distances_m'])),
-                                    'mean_sst_activity': float(np.mean(evidence['activities'])),
-                                    'best_match_timestamp_ns': int(evidence['best_match_timestamp_ns'])
-                                })
-
-                            visual_candidates.sort(key=lambda candidate: (-candidate['match_ratio'], candidate['mean_angle_deg'], candidate['mean_perpendicular_distance_m']))
-
+                    if geometry_evaluated:
+                        if self.get_logger().is_enabled_for(LoggingSeverity.INFO):
                             self.get_logger().info(
                                 f"Geometry obs="
                                 f"{audio_observations[audio_idx]['audio_obs_id']}: "
@@ -1315,104 +2112,7 @@ class AudioCLIPSub(Node):
                         )
 
                     # Narrow down the candidate list by comparing all modalities together with AudioCLIP
-                    audioclip_candidates = []
-                    image_tensors = []
-
-                    for candidate in visual_candidates:
-                        # Select the visual observation nearest to the geometric
-                        # direction match. A crop captured anywhere inside this audio
-                        # clip is temporally valid.
-                        visual_observation = None
-
-                        audio_start_ns = int(audio_observations[audio_idx]["start_ns"])
-                        audio_end_ns = int(audio_observations[audio_idx]["end_ns"])
-                        audio_duration_s = float(audio_observations[audio_idx]["duration_sec"])
-
-                        geometry_timestamp_ns = int(candidate["best_match_timestamp_ns"])
-
-                        maximum_crop_time_difference_s = 0.5 * audio_duration_s + self.visual_crop_latency_allowance_s
-
-                        with self.obs_lock:
-                            cached_observations = list(self.obs_cache.get(int(candidate["world_object_id"]), []))
-
-                        if cached_observations:
-                            nearest_observation = min(cached_observations, key=lambda observation: abs(int(observation["timestamp_ns"]) - geometry_timestamp_ns))
-                            crop_timestamp_ns = int(nearest_observation["timestamp_ns"])
-
-                            time_difference_s = abs(crop_timestamp_ns - geometry_timestamp_ns) / 1e9
-
-                            crop_inside_audio_interval = audio_start_ns <= crop_timestamp_ns <= audio_end_ns
-
-                            crop_accepted = crop_inside_audio_interval or time_difference_s <= maximum_crop_time_difference_s
-
-                            self.get_logger().info(
-                                f"Crop timing obs="
-                                f"{audio_observations[audio_idx]['audio_obs_id']}: "
-                                f"object={candidate['world_object_id']}, "
-                                f"difference={time_difference_s:.3f}s, "
-                                f"inside_clip={crop_inside_audio_interval}, "
-                                f"limit={maximum_crop_time_difference_s:.3f}s, "
-                                f"accepted={crop_accepted}"
-                            )
-
-                            if crop_accepted:
-                                visual_observation = nearest_observation
-                        else:
-                            self.get_logger().info(
-                                f"Crop timing obs="
-                                f"{audio_observations[audio_idx]['audio_obs_id']}: "
-                                f"object={candidate['world_object_id']}, "
-                                f"no cached visual observations"
-                            )
-
-                        if visual_observation is None: continue
-
-                        image_tensor = None
-
-                        # Preprocess visual crop image
-                        compressed_data = np.frombuffer(bytes(visual_observation['crop'].data), dtype=np.uint8)
-                        crop_bgr = cv2.imdecode(compressed_data, cv2.IMREAD_COLOR)
-
-                        if crop_bgr is not None and crop_bgr.size != 0:
-                            crop_rgb = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB)
-                            crop_pil = Image.fromarray(crop_rgb)
-
-                            image_tensor = self.image_transforms(crop_pil)
-
-                        if image_tensor is None: continue
-
-                        # Prepare audioclip candidates
-                        audioclip_candidate = dict(candidate)
-                        audioclip_candidate['visual_observation_timestamp_ns'] = int(visual_observation['timestamp_ns'])
-                        audioclip_candidate['visual_label'] = str(visual_observation['label'])
-                        audioclip_candidate['visual_confidence'] = float(visual_observation['confidence'])
-                        audioclip_candidates.append(audioclip_candidate)
-
-                        image_tensors.append(image_tensor)
-
-                    if image_tensors:
-                        image_batch = torch.stack(image_tensors, dim=0).to(self.aclp.device)
-                        with torch.no_grad():
-                            ((_, image_features, _), _), _ = self.aclp(image=image_batch)
-
-                        image_features = image_features / torch.linalg.norm(image_features, dim=-1, keepdim=True).clamp_min(1e-9)
-                        normalized_audio_feature = audio_features[audio_idx].detach().to(self.aclp.device)
-                        normalized_audio_feature = normalized_audio_feature / torch.linalg.norm(normalized_audio_feature).clamp_min(1e-9)
-
-                        similarities = (image_features @ normalized_audio_feature.reshape(-1, 1)).squeeze(1)
-
-                        for candidate, similarity in zip(audioclip_candidates, similarities):
-                            audio_image_similarity = float(similarity.item())
-                            candidate['audio_image_similarity'] = audio_image_similarity
-                            semantic_score = max(audio_image_similarity, 0.0)
-                            geometric_score = float(candidate['match_ratio'])
-
-                            # An association needs both semantic and spatial support
-                            candidate['association_score'] = semantic_score * geometric_score
-
-                        audioclip_candidates.sort(key=lambda candidate: (-candidate['association_score'], candidate['mean_angle_deg']))
-                    else:
-                        audioclip_candidates = []
+                    audioclip_candidates = self.score_visual_candidates(audio_observations[audio_idx], audio_features[audio_idx], audio_node_id, visual_candidates)
 
                     audio_observations[audio_idx]['geometric_visual_candidates'] = visual_candidates
                     audio_observations[audio_idx]['semantic_visual_candidates'] = audioclip_candidates
@@ -1420,33 +2120,39 @@ class AudioCLIPSub(Node):
                     # Update associated visual-to audio edges
                     audio_node = self.audio_graph_nodes[audio_node_id]
                     audio_node['latest_visual_candidates'] = audioclip_candidates
+                    audio_node['search_cone_origins_map'] = geometry_stats.get('cone_origins_map')
+                    audio_node['search_cone_directions_map'] = geometry_stats.get('cone_directions_map')
 
                     accepted_id = None
                     accepted_similarity = None
                     accepted = False
 
+                    eligible_candidates = [candidate for candidate in audioclip_candidates if candidate['semantically_eligible']]
+
                     if not visual_candidates:
                         status = 'no_geometric_candidate'
                     elif not audioclip_candidates:
                         status = 'no_visual_crop'
+                    elif not eligible_candidates:
+                        # Objects lie in the sound direction, but none of them
+                        # looks like a source of this sound.
+                        status = 'semantic_mismatch'
                     else:
-                        top_candidate = audioclip_candidates[0]
-                        top_similarity = float(top_candidate['audio_image_similarity'])
+                        top_candidate = eligible_candidates[0]
                         top_association_score = float(top_candidate['association_score'])
 
-                        if len(audioclip_candidates) > 1:
-                            second_association_score = float(audioclip_candidates[1]['association_score'])
+                        if len(eligible_candidates) > 1:
+                            second_association_score = float(eligible_candidates[1]['association_score'])
                             association_margin = top_association_score - second_association_score
                         else:
                             association_margin = float('inf')
 
                         top_candidate['association_margin'] = association_margin
-                        sufficient_similarity = top_similarity >= self.minimum_audio_image_similarity
-                        sufficient_margin = association_margin >= self.minimum_association_score_margin
+                        required_margin = self.minimum_association_score_relative_margin * top_association_score
 
-                        if sufficient_similarity and sufficient_margin:
+                        if top_association_score > 0.0 and association_margin >= required_margin:
                             accepted_id = int(top_candidate['world_object_id'])
-                            accepted_similarity = top_similarity
+                            accepted_similarity = float(top_candidate['smoothed_similarity'])
                             accepted = True
                             status = 'semantic_candidate'
                         else:
@@ -1463,7 +2169,10 @@ class AudioCLIPSub(Node):
                             {
                                 'world_object_id': int(candidate['world_object_id']),
                                 'match_ratio': float(candidate['match_ratio']),
+                                'visual_label': str(candidate['visual_label']),
                                 'audio_image_similarity': float(candidate['audio_image_similarity']),
+                                'centered_similarity': float(candidate['centered_similarity']),
+                                'semantically_eligible': bool(candidate['semantically_eligible']),
                                 'association_score': float(candidate['association_score'])
                             }
                             for candidate in audioclip_candidates
@@ -1473,31 +2182,22 @@ class AudioCLIPSub(Node):
                     audio_node['candidate_history'].append(history_entry)
                     audio_node['latest_visual_grounding_status'] = status
 
-                    if accepted:
+                    existing_association = audio_node.get('associated_world_object_id')
+                    supports_existing = accepted and existing_association is not None and int(existing_association) == int(accepted_id)
+
+                    if existing_association is None:
                         audio_node['consecutive_visual_misses'] = 0
-                        existing_association = audio_node.get('associated_world_object_id')
-
-                        if existing_association == accepted_id:
-                            audio_node['visual_grounding_status'] = 'associated'
-                        elif existing_association is None:
-                            audio_node['visual_grounding_status'] = 'semantic_candidate'
-                        else:
-                            audio_node['visual_grounding_status'] = 'ambiguous'
+                        audio_node['visual_grounding_status'] = status
+                    elif supports_existing:
+                        audio_node['consecutive_visual_misses'] = 0
+                        audio_node['visual_grounding_status'] = 'associated'
                     else:
-                        existing_association = audio_node.get('associated_world_object_id')
+                        # The associated object was not supported by this clip.
+                        # A single deviating clip neither removes the edge nor
+                        # changes the persistent status; repeated ones do.
+                        audio_node['consecutive_visual_misses'] += 1
 
-                        if existing_association is None:
-                            audio_node['consecutive_visual_misses'] = 0
-                            audio_node['visual_grounding_status'] = status
-                        else:
-                            audio_node['consecutive_visual_misses'] += 1
-
-                            if audio_node['consecutive_visual_misses'] >= 3:
-                                audio_node['visual_grounding_status'] = 'lost_visual'
-
-                        if existing_association is None:
-                            audio_node['visual_grounding_status'] = status
-                        elif audio_node['consecutive_visual_misses'] >= 3:
+                        if audio_node['consecutive_visual_misses'] >= self.maximum_consecutive_visual_misses:
                             audio_node['visual_grounding_status'] = 'lost_visual'
 
                     if accepted:
@@ -1510,6 +2210,8 @@ class AudioCLIPSub(Node):
                             accepted_support_ratio = 0.0
                         edge_key = (int(audio_node_id), int(accepted_id), 'audio_visual')
 
+                        # The edge collects evidence from its first acceptance,
+                        # but it only becomes active once it is confirmed.
                         if edge_key not in self.audio_visual_edges:
                             self.audio_visual_edges[edge_key] = {
                                 'audio_node_id': int(audio_node_id),
@@ -1519,9 +2221,9 @@ class AudioCLIPSub(Node):
                                 'last_seen_ns': int(audio_observations[audio_idx]['end_ns']),
                                 'support_count': 0,
                                 'support_ratio': 0.0,
-                                'latest_audio_image_similarity': accepted_similarity,
+                                'latest_centered_similarity': accepted_similarity,
                                 'recent_evidence': deque(maxlen=10),
-                                'active': True,
+                                'active': False,
                                 'confirmed': False
                             }
 
@@ -1530,18 +2232,15 @@ class AudioCLIPSub(Node):
                         edge['last_seen_ns'] = int(audio_observations[audio_idx]['end_ns'])
                         edge['support_count'] += 1
                         edge['support_ratio'] = accepted_support_ratio
-                        edge['latest_audio_image_similarity'] = accepted_similarity
-                        edge['active'] = True
+                        edge['latest_centered_similarity'] = accepted_similarity
                         edge['recent_evidence'].append({
                             'audio_obs_id': int(audio_observations[audio_idx]['audio_obs_id']),
                             'timestamp_ns': int(audio_observations[audio_idx]['end_ns']),
-                            'audio_image_similarity': float(accepted_similarity),
-                            'match_ratio': float(audioclip_candidates[0]['match_ratio'])
+                            'centered_similarity': float(accepted_similarity),
+                            'match_ratio': float(top_candidate['match_ratio'])
                         })
 
-                        existing_association = audio_node.get('associated_world_object_id')
-
-                        if existing_association is None or int(existing_association) == int(accepted_id):
+                        if existing_association is None or supports_existing:
                             required_support_count = self.minimum_edge_support_count
                             required_support_ratio = self.minimum_edge_support_ratio
                         else:
@@ -1549,23 +2248,47 @@ class AudioCLIPSub(Node):
                             required_support_ratio = self.minimum_switch_support_ratio
 
                         confirmed = accepted_support_count >= required_support_count and accepted_support_ratio >= required_support_ratio
-                        edge['confirmed'] = bool(edge.get('confirmed', False) or confirmed)
 
                         if confirmed:
-                            for other_edge_key, other_edge in self.audio_visual_edges.items():
-                                if other_edge_key == edge_key:
-                                    continue
-
-                                if int(other_edge['audio_node_id']) == int(audio_node_id):
-                                    other_edge['active'] = False
-
-                            edge['active'] = True
                             edge['confirmed'] = True
 
                             audio_node['visual_grounding_status'] = 'associated'
                             audio_node['associated_world_object_id'] = accepted_id
+                            audio_node['consecutive_visual_misses'] = 0
+
+                    # An audio node has at most one active edge: the confirmed
+                    # edge to its currently associated visual object.
+                    associated_world_object_id = audio_node.get('associated_world_object_id')
+                    visually_grounded = audio_node['visual_grounding_status'] == 'associated' and associated_world_object_id is not None
+
+                    for node_edge in self.audio_visual_edges.values():
+                        if int(node_edge['audio_node_id']) != int(audio_node_id):
+                            continue
+
+                        node_edge['active'] = bool(
+                            visually_grounded
+                            and node_edge.get('confirmed', False)
+                            and int(node_edge['world_object_id']) == int(associated_world_object_id)
+                        )
 
                     self.audio_graph_nodes[audio_node_id]['past_observations'].append(audio_observations[audio_idx].copy())
+
+                    # (object id, visual class, raw audio-image cosine, per-crop
+                    #  baseline, centred cosine, eligible, match ratio, joint score)
+                    candidate_summaries = [
+                        (
+                            candidate['world_object_id'],
+                            candidate['visual_label'],
+                            'raw=%.3f' % candidate['audio_image_similarity'],
+                            'baseline=%.3f' % candidate['baseline_similarity'],
+                            'centered=%.3f' % candidate['centered_similarity'],
+                            'smoothed=%.3f(n=%d)' % (candidate['smoothed_similarity'], candidate['evidence_count']),
+                            'eligible=%s' % candidate['semantically_eligible'],
+                            'ratio=%.2f' % candidate['match_ratio'],
+                            'score=%.4f' % candidate['association_score'],
+                        )
+                        for candidate in audioclip_candidates
+                    ]
                     audio_node = self.audio_graph_nodes[audio_node_id]
 
                     self.get_logger().info(
@@ -1584,7 +2307,7 @@ class AudioCLIPSub(Node):
                         f"geometric_candidates="
                         f"{len(visual_candidates)}, "
                         f"semantic_candidates="
-                        f"{[(candidate['world_object_id'], candidate['visual_label'], round(candidate['audio_image_similarity'], 3), round(candidate['match_ratio'], 2), round(candidate['association_score'], 3)) for candidate in audioclip_candidates]}, "
+                        f"{candidate_summaries}, "
                         f"latest_status="
                         f"{audio_node['latest_visual_grounding_status']}, "
                         f"persistent_status="
@@ -1628,7 +2351,13 @@ class AudioCLIPSub(Node):
                     # self.get_logger().info(f"Sstlist i: {sstlist[0][1]}")
                     # self.get_logger().info(f"Sstlist stride: {sstlist[0][2]}")
 
-                    self.get_logger().info(f"\033[95m{query + results}\033[0m")
+                    # The scores above are those of the clip as recorded. Say so
+                    # when the label was taken after leakage removal instead.
+                    classification_text = classification_texts[audio_idx]
+                    if audio_observations[audio_idx]['label'] != audio_observations[audio_idx]['raw_label']:
+                        classification_text += f"  [as recorded; label after leakage removal: {audio_observations[audio_idx]['label']}]"
+
+                    self.get_logger().info(f"\033[95m{classification_text}\033[0m")
                     source_counter += 1
                     # source_counter += sstlist[0][2][audio_idx]
                 
@@ -1761,6 +2490,17 @@ class AudioCLIPSub(Node):
 
                     audio_graph_marker_array.markers.append(text_marker)
 
+                # Visualize the search cones of the latest clip of every
+                # active audio node, flattened onto the horizontal plane.
+                if self.visualize_cones_flag:
+                    for node in self.audio_graph_nodes.values():
+                        if not node.get("active", False): continue
+
+                        cone_marker = self.build_search_cone_marker(node, sss_header.stamp)
+
+                        if cone_marker is not None:
+                            audio_graph_marker_array.markers.append(cone_marker)
+
                 # Visualize audio-to-visual node association edges
                 audio_visual_edge_marker = Marker()
 
@@ -1844,10 +2584,9 @@ class AudioCLIPSub(Node):
                     # else:
                     #     self.get_logger().info(f"\033[91mSemantic clusters: {semantic_clusters}\033[0m")
             except Exception as e:
-                self.get_logger().error(f"Inference error: {str(e)}")
+                self.get_logger().error(f"Inference error: {str(e)}\n{traceback.format_exc()}")
             finally:
-                for _ in range(self.batch_size):
-                    self.audioclip_q.task_done()
+                self.audioclip_q.task_done()
 
     @staticmethod
     def quaternion_to_rotation_matrix(quaternion):
